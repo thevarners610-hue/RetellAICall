@@ -2325,6 +2325,29 @@ function watchForMiss(callId, args) {
   setTimeout(check, 3 * 60 * 1000);
 }
 
+// Look up recent reminder calls (status, recording, transcript). Same token.
+//   GET /reminder-call/calls?limit=5        GET /reminder-call/calls/:id
+const summarizeCall = (c) => ({
+  call_id: c.call_id, status: c.call_status, start: c.start_timestamp ? new Date(c.start_timestamp).toISOString() : null,
+  duration_s: Math.round((c.duration_ms || 0) / 1000), disconnection_reason: c.disconnection_reason,
+  agent_id: c.agent_id, metadata: c.metadata, extra: c.retell_llm_dynamic_variables?.extra,
+  recording_url: c.recording_url || null, transcript: c.transcript || null,
+});
+app.get("/reminder-call/calls/:id", async (req, res) => {
+  if (!reminderAuthOk(req)) return res.status(401).json({ error: "unauthorized" });
+  try { res.json(summarizeCall(await retellApi("GET", `/v2/get-call/${encodeURIComponent(req.params.id)}`))); }
+  catch (e) { res.status(500).json({ error: String(e.message || e) }); }
+});
+app.get("/reminder-call/calls", async (req, res) => {
+  if (!reminderAuthOk(req)) return res.status(401).json({ error: "unauthorized" });
+  try {
+    const limit = Math.min(Number(req.query.limit) || 5, 20);
+    const d = await retellApi("POST", "/v2/list-calls", { limit: 50, sort_order: "descending" });
+    const calls = (Array.isArray(d) ? d : d?.items || []).filter((c) => c.metadata?.purpose === "asia-reminder").slice(0, limit);
+    res.json(calls.map(summarizeCall));
+  } catch (e) { res.status(500).json({ error: String(e.message || e) }); }
+});
+
 app.post("/reminder-call", async (req, res) => {
   if (!reminderAuthOk(req)) return res.status(401).json({ error: "unauthorized" });
   let body = {};
