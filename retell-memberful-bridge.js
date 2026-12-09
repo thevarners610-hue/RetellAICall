@@ -573,9 +573,9 @@ const LAUNCHPASS_APP = "ca_8gbjnNKiaolAbfuGRz23VAoInys4FyG8"; // LaunchPass's St
 const lpIndex = { byEmail: new Map(), ready: false, builtAt: 0, building: false, error: null };
 const stripeProductNames = new Map();
 
-async function stripeGet(path) {
+async function stripeGet(path, key = process.env.STRIPE_READ_KEY) {
   const r = await fetch(`https://api.stripe.com/v1${path}`, {
-    headers: { Authorization: `Bearer ${process.env.STRIPE_READ_KEY}`, "Stripe-Version": STRIPE_API_VERSION },
+    headers: { Authorization: `Bearer ${key}`, "Stripe-Version": STRIPE_API_VERSION },
   });
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(`Stripe ${r.status}: ${body?.error?.message}`);
@@ -1296,10 +1296,12 @@ function planBillingAction(action, s, days) {
 // Recent successful payments in Stripe for this email (Memberful and LaunchPass both charge through
 // HDN's Stripe account), newest first
 async function recentPayments(email) {
-  const cust = await stripeGet(`/customers/search?${new URLSearchParams({ query: `email:'${email.replace(/'/g, "")}'`, limit: "10" })}`);
+  // Uses the billing-actions key (Charges and Refunds + Customers), not the LaunchPass read key
+  const key = process.env.STRIPE_WRITE_KEY;
+  const cust = await stripeGet(`/customers/search?${new URLSearchParams({ query: `email:'${email.replace(/'/g, "")}'`, limit: "10" })}`, key);
   const charges = [];
   for (const c of cust.data || []) {
-    const r = await stripeGet(`/charges?${new URLSearchParams({ customer: c.id, limit: "10" })}`);
+    const r = await stripeGet(`/charges?${new URLSearchParams({ customer: c.id, limit: "10" })}`, key);
     for (const ch of r.data || []) if (ch.status === "succeeded" && ch.paid) charges.push(ch);
   }
   return charges.sort((a, b) => b.created - a.created).slice(0, 5);
