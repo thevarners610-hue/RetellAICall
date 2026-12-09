@@ -10,6 +10,8 @@
 //    response soon as a phone/computer push notification and/or email
 //  - Auto-merge duplicate tickets: a new ticket from someone who already has an
 //    open ticket is merged into it and keeps that owner (plus an hourly sweep)
+//  - LaunchPass members (hourly, from Stripe) are included in the HubSpot billing
+//    sync, ticket billing summaries, the HDN Membership object and Riya's lookup
 //  - Trial sync (hourly): copies Memberful trial end dates to HubSpot contacts
 //    so a HubSpot workflow can send a reminder before the trial converts
 // Deploy on Railway. Env vars:
@@ -18,6 +20,7 @@
 //   ZAPIER_SMS_HOOK_URL, ZAPIER_SMS_TOKEN,
 //   ADMIN_TOKEN (optional, lets you trigger the trial sync / dispute alert on demand),
 //   STRIPE_DISPUTES_KEY (restricted key, Disputes: Read),
+//   STRIPE_READ_KEY (restricted key, Subscriptions/Customers/Invoices/Products: Read) for LaunchPass members,
 //   ALERT_NTFY_TOPIC (phone/computer push) and/or ALERT_EMAIL_HOOK (Zapier hook -> Gmail)
 // npm i express retell-sdk
 
@@ -210,7 +213,8 @@ app.post("/lookup-member", verifyRetell, async (req, res) => {
   try {
     const { data, errors } = await memberful(LOOKUP, { email });
     if (errors) console.error(errors);
-    const m = data?.memberByEmail;
+    const lp = lpIndex.byEmail.get(email);
+    const m = data?.memberByEmail ? withLaunchPass({ ...data.memberByEmail, email }) : lp || null;
     if (!m) {
       return res.json({
         result: "No member found with that email. Ask if they used a different email.",
@@ -231,8 +235,12 @@ app.post("/lookup-member", verifyRetell, async (req, res) => {
         any_past_due: active.some((s) => s.pastDue),
         // Last few ended plans, so Riya can explain an expired trial or lapsed plan
         past_plans: subs.filter((s) => !s.active).slice(0, 3).map(subDetails),
+        // Where they pay: Memberful, LaunchPass, or both (LaunchPass plans also say "[LaunchPass]")
+        pays_through: m.source === "LaunchPass" ? "LaunchPass" : hasLaunchPass(m) ? "Memberful and LaunchPass" : "Memberful",
         // Discord: linked? in the server? which roles?
-        discord: await discordStatus(m.discordUserId, active.map((x) => x.plan?.name)),
+        discord: m.source === "LaunchPass"
+          ? { checked: false, summary: "Joined Discord through LaunchPass; the lookup can't see their Discord account" }
+          : await discordStatus(m.discordUserId, active.filter((x) => x.source !== "LaunchPass").map((x) => x.plan?.name)),
       },
     });
   } catch (e) {
@@ -542,11 +550,170 @@ async function refreshMemberIndex({ full = false } = {}) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// LaunchPass members (read-only, from Stripe)
+// LaunchPass has no API, but every LaunchPass checkout is a normal Stripe
+// subscription tagged with metadata.launchpassVersion. Hourly, the bridge loads
+// those subscriptions and turns each into the same shape as a Memberful member,
+// so the billing sync, ticket summaries, the HDN Membership object and Riya's
+// lookup all cover LaunchPass members too. Plans show as "... [LaunchPass]".
+// If someone has both, their LaunchPass subscriptions are merged into their
+// Memberful record (matched by email).
+// Env: STRIPE_READ_KEY (restricted key: Subscriptions, Customers, Invoices,
+//      Products all Read), optional LAUNCHPASS_SINCE (default 2026-11-01).
+// ---------------------------------------------------------------------------
+
+const LAUNCHPASS_APP = "ca_8gbjnNKiaolAbfuGRz23VAoInys4FyG8"; // LaunchPass's Stripe Connect app
+const lpIndex = { byEmail: new Map(), ready: false, builtAt: 0, building: false, error: null };
+const stripeProductNames = new Map();
+
+async function stripeGet(path) {
+  const r = await fetch(`https://api.stripe.com/v1${path}`, {
+    headers: { Authorization: `Bearer ${process.env.STRIPE_READ_KEY}` },
+  });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(`Stripe ${r.status}: ${body?.error?.message}`);
+  return body;
+}
+
+async function stripeProductName(id) {
+  if (!id) return "LaunchPass plan";
+  if (!stripeProductNames.has(id)) {
+    try { stripeProductNames.set(id, (await stripeGet(`/products/${id}`)).name || "LaunchPass plan"); }
+    catch { return "LaunchPass plan"; }
+  }
+  return stripeProductNames.get(id);
+}
+
+function isLaunchPassSub(s) {
+  return s.application === LAUNCHPASS_APP || !!(s.metadata?.launchpassVersion || s.metadata?.launchPassVersion);
+}
+
+// One Stripe subscription -> the same fields the Memberful code reads (SUB_FIELDS)
+async function lpToSub(s) {
+  const item = s.items?.data?.[0];
+  const price = item?.price || s.plan || {};
+  const live = ["trialing", "active", "past_due", "unpaid", "incomplete"].includes(s.status);
+  const periodEnd = item?.current_period_end || s.current_period_end || null;
+  return {
+    source: "LaunchPass",
+    stripeSubscriptionId: s.id,
+    canceledAt: s.cancel_at_period_end || s.cancel_at ? s.canceled_at || null : null,
+    active: live,
+    autorenew: live && !s.cancel_at_period_end && !s.cancel_at,
+    pastDue: ["past_due", "unpaid", "incomplete"].includes(s.status),
+    createdAt: s.created,
+    activatedAt: s.start_date || s.created,
+    expiresAt: live ? s.cancel_at || periodEnd : s.ended_at || s.canceled_at || periodEnd,
+    trialStartAt: s.trial_start || null,
+    trialEndAt: s.trial_end || null,
+    plan: {
+      name: `${await stripeProductName(typeof price.product === "string" ? price.product : price.product?.id)} [LaunchPass]`,
+      priceCents: price.unit_amount ?? price.amount ?? null,
+      intervalUnit: price.recurring?.interval || price.interval || null,
+      intervalCount: price.recurring?.interval_count || price.interval_count || 1,
+    },
+  };
+}
+
+async function refreshLaunchPassIndex() {
+  if (!process.env.STRIPE_READ_KEY) { lpIndex.error = "STRIPE_READ_KEY not set"; return; }
+  if (lpIndex.building) return;
+  lpIndex.building = true;
+  const started = Date.now();
+  try {
+    const since = Math.floor(new Date(process.env.LAUNCHPASS_SINCE || "2026-11-01T00:00:00Z").getTime() / 1000);
+    const byEmail = new Map();
+    let startingAfter = null, seen = 0;
+    for (let page = 0; page < 100; page++) {
+      const qs = new URLSearchParams({ status: "all", limit: "100", "created[gte]": String(since) });
+      qs.append("expand[]", "data.customer");
+      qs.append("expand[]", "data.latest_invoice");
+      if (startingAfter) qs.set("starting_after", startingAfter);
+      const body = await stripeGet(`/subscriptions?${qs}`);
+      for (const s of body.data || []) {
+        seen++;
+        if (!isLaunchPassSub(s)) continue;
+        const c = typeof s.customer === "object" ? s.customer : null;
+        const email = (c?.email || "").trim().toLowerCase();
+        if (!email || c?.deleted) continue;
+        const m = byEmail.get(email) || {
+          id: `lp:${c.id}`,
+          source: "LaunchPass",
+          fullName: c.name || "",
+          email,
+          phoneNumber: c.phone || null,
+          discordUserId: null,
+          stripeCustomerId: c.id,
+          affiliate: c.metadata?.Affiliate || null,
+          orders: [],
+          subscriptions: [],
+        };
+        m.subscriptions.push(await lpToSub(s));
+        const inv = typeof s.latest_invoice === "object" ? s.latest_invoice : null;
+        if (inv && inv.status === "paid" && (inv.amount_paid || 0) > 0) {
+          m.orders.push({ createdAt: inv.status_transitions?.paid_at || inv.created, totalCents: inv.amount_paid, status: "completed" });
+        }
+        byEmail.set(email, m);
+      }
+      if (!body.has_more || !body.data?.length) break;
+      startingAfter = body.data[body.data.length - 1].id;
+    }
+    lpIndex.byEmail = byEmail;
+    lpIndex.ready = true;
+    lpIndex.builtAt = Date.now();
+    lpIndex.error = null;
+    console.log(`LaunchPass index: ${byEmail.size} members from ${seen} Stripe subscriptions, ${Math.round((Date.now() - started) / 1000)}s`);
+  } catch (e) {
+    lpIndex.error = String(e.message || e);
+    console.error("LaunchPass index refresh failed:", lpIndex.error);
+  } finally {
+    lpIndex.building = false;
+  }
+}
+
+// A Memberful member with any LaunchPass subscriptions (same email) folded in
+function withLaunchPass(m) {
+  const lp = lpIndex.byEmail.get((m?.email || "").trim().toLowerCase());
+  if (!lp) return m;
+  return {
+    ...m,
+    stripeCustomerId: lp.stripeCustomerId,
+    affiliate: lp.affiliate,
+    orders: [...(m.orders || []), ...lp.orders],
+    subscriptions: [...(m.subscriptions || []), ...lp.subscriptions],
+  };
+}
+
+// Every member to sync: Memberful members (plus their LaunchPass subs) and LaunchPass-only members
+function* allBillingMembers() {
+  const memberfulEmails = new Set();
+  for (const m of memberIndex.byId.values()) {
+    const e = (m.email || "").trim().toLowerCase();
+    if (e) memberfulEmails.add(e);
+    yield withLaunchPass(m);
+  }
+  for (const [e, lp] of lpIndex.byEmail) if (!memberfulEmails.has(e)) yield lp;
+}
+
+function hasLaunchPass(m) {
+  return (m?.subscriptions || []).some((s) => s.source === "LaunchPass");
+}
+
+// Manual: POST /admin/launchpass-sync (header x-admin-token) -> reload LaunchPass and run the billing sync
+app.post("/admin/launchpass-sync", async (req, res) => {
+  if (!adminOk(req)) return res.status(401).json({ error: "unauthorized" });
+  await refreshLaunchPassIndex();
+  if (memberIndex.ready) syncBillingToHubSpot().catch((e) => console.error("Billing sync failed:", e));
+  res.json({ launchpass_members: lpIndex.byEmail.size, error: lpIndex.error, billing_sync_started: memberIndex.ready });
+});
+
 // Build at startup, pick up new members hourly, full rebuild every 24 hours
 // Full refresh at startup and every hour (so billing changes like auto-renew are caught),
 // then push billing facts to HubSpot contacts
 async function refreshAndSyncBilling() {
   await refreshMemberIndex({ full: true });
+  await refreshLaunchPassIndex();
   if (memberIndex.ready) await syncBillingToHubSpot().catch((e) => console.error("Billing sync failed:", e));
   if (MERGE.enabled) await sweepDuplicateTickets().catch((e) => console.error("Duplicate ticket sweep failed:", e));
   if (memberIndex.ready) await refreshOpenTicketSummaries().catch((e) => console.error("Ticket summaries failed:", e));
@@ -598,10 +765,13 @@ function billingFacts(m) {
     hdn_member_since: firstSub ? String(prDateMs(firstSub)) : "",
     hdn_discord_user_id: m.discordUserId ? String(m.discordUserId) : "",
     // Keep the older Memberful properties current too, since existing lists and
-    // marketing-status workflows still use them (the old Zaps that wrote them are off)
-    memberful_member_status: { active: "Active", trial: "Trial Active", past_due: "Past Due", canceled_with_access: "Cancelled", ended: "Cancelled" }[status],
-    memberful_plan_name: sub.plan?.name || "",
-    memberful_subscription_expires: sub.expiresAt ? String(prDateMs(sub.expiresAt)) : "",
+    // marketing-status workflows still use them (the old Zaps that wrote them are off).
+    // Left alone when the main plan is a LaunchPass one, so Memberful-only lists don't change.
+    ...(sub.source === "LaunchPass" ? {} : {
+      memberful_member_status: { active: "Active", trial: "Trial Active", past_due: "Past Due", canceled_with_access: "Cancelled", ended: "Cancelled" }[status],
+      memberful_plan_name: sub.plan?.name || "",
+      memberful_subscription_expires: sub.expiresAt ? String(prDateMs(sub.expiresAt)) : "",
+    }),
   };
 }
 
@@ -619,8 +789,8 @@ function membershipProps(m, f) {
     last_payment: f.hdn_last_payment_amount ? `$${Number(f.hdn_last_payment_amount).toFixed(2)} on ${day(f.hdn_last_payment_date)}` : "none on record",
     access_ends: day(f.hdn_access_ends),
     auto_renew_turned_off_on: off ? day(off) : f.hdn_auto_renew === "true" ? "n/a (still on)" : "not recorded (before Oct 2026)",
-    discord_connected: m.discordUserId ? "Yes" : "No",
-    memberful_id: String(m.id),
+    discord_connected: m.discordUserId ? "Yes" : m.source === "LaunchPass" ? "Managed by LaunchPass (not visible here)" : "No",
+    memberful_id: m.source === "LaunchPass" ? `none (LaunchPass only, Stripe ${m.stripeCustomerId})` : String(m.id),
   };
 }
 
@@ -658,7 +828,7 @@ async function syncBillingToHubSpot() {
   const changed = [];
   const all = [];
 
-  for (const m of memberIndex.byId.values()) {
+  for (const m of allBillingMembers()) {
     const email = (m.email || "").trim().toLowerCase();
     if (!email || email.startsWith("test@")) continue;
     const sub = primarySub(m);
@@ -668,7 +838,9 @@ async function syncBillingToHubSpot() {
     // Detect auto-renew switching from on to off (the cancellation moment)
     const ar = !!(sub.active && sub.autorenew);
     const prev = billingState.prevAutoRenew.get(m.id);
-    if (billingState.primed && prev === true && ar === false && !billingState.offDate.has(m.id)) {
+    if (sub.source === "LaunchPass" && !ar && sub.canceledAt) {
+      billingState.offDate.set(m.id, String(prDateMs(sub.canceledAt))); // Stripe records the exact day
+    } else if (billingState.primed && prev === true && ar === false && !billingState.offDate.has(m.id)) {
       billingState.offDate.set(m.id, today);
     }
     if (ar === true) billingState.offDate.delete(m.id); // renewed / turned back on
@@ -843,10 +1015,11 @@ async function findMemberForBilling(email) {
   const e = (email || "").trim().toLowerCase();
   if (!e) return null;
   if (memberIndex.ready) {
-    for (const m of memberIndex.byId.values()) if ((m.email || "").toLowerCase() === e) return m;
+    for (const m of memberIndex.byId.values()) if ((m.email || "").toLowerCase() === e) return withLaunchPass(m);
   }
   const { data } = await memberful(MEMBER_BY_EMAIL, { email: e });
-  return data?.memberByEmail || null;
+  if (data?.memberByEmail) return withLaunchPass(data.memberByEmail);
+  return lpIndex.byEmail.get(e) || null;
 }
 
 const STATUS_TEXT = {
@@ -870,10 +1043,26 @@ function billingSummaryText(m) {
     `Auto-renew: ${f.hdn_auto_renew === "true" ? "ON (will be charged on the renewal date)" : "OFF (will not be charged again)"}`,
     `Last payment: ${f.hdn_last_payment_amount ? `$${Number(f.hdn_last_payment_amount).toFixed(2)} on ${day(f.hdn_last_payment_date)}` : "none on record"}`,
     `Auto-renew turned off on: ${off ? day(off) : f.hdn_auto_renew === "true" ? "n/a (still on)" : "not recorded (canceled before Oct 2026 tracking began)"}`,
-    `Discord: ${m.discordUserId ? "connected in Memberful" : "NOT connected in Memberful"}`,
-    `Rule: Memberful never charges a renewal on a canceled subscription, so any payment that went through was made while auto-renew was ON.`,
-    `Updated: ${day(prDateMs(Math.floor(Date.now() / 1000)))}`,
+    `Discord: ${m.discordUserId ? "connected in Memberful" : m.source === "LaunchPass" ? "joined through LaunchPass (check the Discord username in LaunchPass)" : "NOT connected in Memberful"}`,
   ];
+  if (hasLaunchPass(m)) {
+    const lpSubs = sortSubs(m.subscriptions.filter((s) => s.source === "LaunchPass"));
+    lines.push(
+      `LaunchPass: ${lpSubs.map(subLine).join(" | ")}`,
+      `Pays through: ${
+        m.source === "LaunchPass" ? "LaunchPass only (no Memberful account)"
+        : m.subscriptions.some((s) => s.active && s.source !== "LaunchPass") && lpSubs.some((s) => s.active)
+          ? "BOTH Memberful and LaunchPass, each with an active plan. Check for double billing"
+          : "LaunchPass and Memberful (has a Memberful account too, but only one of them has an active plan)"
+      }`,
+      `To cancel or refund a LaunchPass plan: do it in Stripe (customer ${m.stripeCustomerId}), not Memberful. LaunchPass's admin can't cancel members who are on a trial.`,
+    );
+    if (m.affiliate) lines.push(`Referred by affiliate: ${m.affiliate}`);
+  }
+  if (m.source !== "LaunchPass") {
+    lines.push(`Rule: Memberful never charges a renewal on a canceled subscription, so any payment that went through was made while auto-renew was ON.`);
+  }
+  lines.push(`Updated: ${day(prDateMs(Math.floor(Date.now() / 1000)))}`);
   return lines.join("\n");
 }
 
@@ -887,7 +1076,7 @@ async function summarizeTicket(ticketId) {
   const m = await findMemberForBilling(email);
   const summary = m
     ? billingSummaryText(m)
-    : `No Memberful account found for ${email}. They may have joined with a different email, or pay through Whop. Ask for the email they used to sign up.`;
+    : `No Memberful or LaunchPass account found for ${email}. They may have joined with a different email, or pay through Whop. Ask for the email they used to sign up.`;
   await hubspot("PATCH", `/crm/v3/objects/tickets/${ticketId}`, {
     properties: { hdn_member_email: email, hdn_billing_summary: summary },
   });
