@@ -566,13 +566,16 @@ async function refreshMemberIndex({ full = false } = {}) {
 //      Products all Read), optional LAUNCHPASS_SINCE (default 2026-11-01).
 // ---------------------------------------------------------------------------
 
+// HDN's Stripe account defaults to API version 2020-03-02, which has no customer search.
+// Pin a newer version for the bridge's own calls (period end is still on the subscription in this version).
+const STRIPE_API_VERSION = "2024-06-20";
 const LAUNCHPASS_APP = "ca_8gbjnNKiaolAbfuGRz23VAoInys4FyG8"; // LaunchPass's Stripe Connect app
 const lpIndex = { byEmail: new Map(), ready: false, builtAt: 0, building: false, error: null };
 const stripeProductNames = new Map();
 
 async function stripeGet(path) {
   const r = await fetch(`https://api.stripe.com/v1${path}`, {
-    headers: { Authorization: `Bearer ${process.env.STRIPE_READ_KEY}` },
+    headers: { Authorization: `Bearer ${process.env.STRIPE_READ_KEY}`, "Stripe-Version": STRIPE_API_VERSION },
   });
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(`Stripe ${r.status}: ${body?.error?.message}`);
@@ -1218,7 +1221,7 @@ const MAX_EXTEND_DAYS = 30;
 async function stripeWrite(path, params) {
   const r = await fetch(`https://api.stripe.com/v1${path}`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${process.env.STRIPE_WRITE_KEY}`, "Content-Type": "application/x-www-form-urlencoded" },
+    headers: { Authorization: `Bearer ${process.env.STRIPE_WRITE_KEY}`, "Content-Type": "application/x-www-form-urlencoded", "Stripe-Version": STRIPE_API_VERSION },
     body: new URLSearchParams(params),
   });
   const body = await r.json().catch(() => ({}));
@@ -1429,7 +1432,7 @@ async function runBillingAction(ticketId, value, sourceId) {
     await summarizeTicket(ticketId).catch(() => {});
   } catch (e) {
     console.error("Billing action failed:", e);
-    await say(`Something went wrong: ${String(e.message || e).slice(0, 300)}<br><br>Check the plan by hand before trying again; the change may or may not have gone through.`).catch(() => {});
+    await say(`Something went wrong: ${String(e.message || e).slice(0, 300)}<br><br>${confirm ? "Check the plan by hand before trying again; the change may or may not have gone through." : "This was only a preview, so nothing was changed."}`).catch(() => {});
   } finally {
     await reset().catch(() => {});
   }
