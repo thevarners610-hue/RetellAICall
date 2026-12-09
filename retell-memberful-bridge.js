@@ -12,6 +12,8 @@
 //    open ticket is merged into it and keeps that owner (plus an hourly sweep)
 //  - LaunchPass members (hourly, from Stripe) are included in the HubSpot billing
 //    sync, ticket billing summaries, the HDN Membership object and Riya's lookup
+//  - Billing actions on tickets: cancel auto-renew, extend access, refund (refund
+//    needs the "Refund approved by Asia" box), each Preview then Confirm
 //  - Trial sync (hourly): copies Memberful trial end dates to HubSpot contacts
 //    so a HubSpot workflow can send a reminder before the trial converts
 // Deploy on Railway. Env vars:
@@ -21,6 +23,7 @@
 //   ADMIN_TOKEN (optional, lets you trigger the trial sync / dispute alert on demand),
 //   STRIPE_DISPUTES_KEY (restricted key, Disputes: Read),
 //   STRIPE_READ_KEY (restricted key, Subscriptions/Customers/Invoices/Products: Read) for LaunchPass members,
+//   STRIPE_WRITE_KEY (restricted key: Subscriptions Write, Charges and Refunds Write, Customers Read) for ticket billing actions,
 //   ALERT_NTFY_TOPIC (phone/computer push) and/or ALERT_EMAIL_HOOK (Zapier hook -> Gmail)
 // npm i express retell-sdk
 
@@ -69,7 +72,7 @@ async function memberful(query, variables) {
 }
 
 // Confirm field names in Memberful's API Explorer before going live
-const SUB_FIELDS = "active autorenew pastDue createdAt activatedAt expiresAt trialStartAt trialEndAt plan { name priceCents intervalUnit intervalCount }";
+const SUB_FIELDS = "id active autorenew pastDue createdAt activatedAt expiresAt trialStartAt trialEndAt plan { name priceCents intervalUnit intervalCount }";
 
 const LOOKUP = `
   query ($email: String!) {
@@ -1189,6 +1192,249 @@ app.post("/admin/membership", async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Billing actions from a HubSpot ticket (team-only)
+//
+// Agents set "Billing action" on a ticket. Preview first, then Confirm:
+//   - Cancel auto-renew: Memberful subscriptionSetAutoRenew(false), or for a
+//     LaunchPass plan, Stripe cancel_at_period_end. They keep access until the
+//     end of what they paid for (or the end of their trial). Nothing is refunded.
+//   - Extend access by N days (1-30, "Billing action days"): Memberful
+//     subscriptionChangeExpirationTime(+N days). LaunchPass: only for members on
+//     a trial (moves the trial end); paid LaunchPass plans are left to Asia.
+// "Billing action plan #" picks which active plan when they have more than one.
+// Confirm only works within 30 minutes of a Preview for the same plan and days.
+// Every preview and change is logged as a ticket note with who did it.
+// No refunds and no immediate cancellations here: those stay with Asia.
+// Env: STRIPE_WRITE_KEY (restricted key, Subscriptions: Write) for LaunchPass.
+// ---------------------------------------------------------------------------
+
+const SET_AUTORENEW = `mutation ($id: ID!, $autorenew: Boolean!) { subscriptionSetAutoRenew(id: $id, autorenew: $autorenew) { subscription { ${SUB_FIELDS} } } }`;
+const CHANGE_EXPIRATION = `mutation ($id: ID!, $expiresAt: Int!) { subscriptionChangeExpirationTime(id: $id, expiresAt: $expiresAt) { subscription { ${SUB_FIELDS} } } }`;
+const BILLING_ACTION_PROPS = ["billing_action", "billing_action_days", "billing_action_plan_number", "billing_action_refund_amount", "refund_approved_by_asia"];
+const pendingBillingActions = new Map(); // ticketId -> { action, subKey, days, at }
+const MAX_EXTEND_DAYS = 30;
+
+async function stripeWrite(path, params) {
+  const r = await fetch(`https://api.stripe.com/v1${path}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${process.env.STRIPE_WRITE_KEY}`, "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(params),
+  });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(`Stripe ${r.status}: ${body?.error?.message}`);
+  return body;
+}
+
+// Live data (not the hourly index), so the preview and the change see the current state
+async function liveMemberForEmail(email) {
+  const { data, errors } = await memberful(MEMBER_BY_EMAIL, { email });
+  if (errors) throw new Error(`Memberful: ${errors[0]?.message}`);
+  let m = data?.memberByEmail ? { ...data.memberByEmail, email } : null;
+  if (process.env.STRIPE_READ_KEY) {
+    const lp = lpIndex.byEmail.get(email);
+    if (lp) {
+      // Re-read each LaunchPass subscription from Stripe
+      const subs = [];
+      for (const s of lp.subscriptions) {
+        try { subs.push(await lpToSub(await stripeGet(`/subscriptions/${s.stripeSubscriptionId}`))); } catch { subs.push(s); }
+      }
+      const fresh = { ...lp, subscriptions: subs };
+      lpIndex.byEmail.set(email, fresh);
+    }
+  }
+  if (m) return withLaunchPass(m);
+  return lpIndex.byEmail.get(email) || null;
+}
+
+async function hubspotUserName(sourceId) {
+  const id = String(sourceId || "").match(/userId:(\d+)/)?.[1];
+  if (!id) return "someone on the team";
+  try {
+    const o = await hubspot("GET", `/crm/v3/owners/${id}?idProperty=userId`);
+    return `${o.firstName || ""} ${o.lastName || ""}`.trim() || o.email || `user ${id}`;
+  } catch { return `user ${id}`; }
+}
+
+function subKeyOf(s) {
+  return s.source === "LaunchPass" ? `lp:${s.stripeSubscriptionId}` : `mf:${s.id}`;
+}
+
+// What would happen, in plain English, or why it can't be done
+function planBillingAction(action, s, days) {
+  const now = Date.now() / 1000;
+  const lp = s.source === "LaunchPass";
+  const onTrial = s.active && s.trialEndAt && s.trialEndAt > now;
+  const label = `${s.plan?.name || "plan"}${planPrice(s.plan) ? ` (${planPrice(s.plan)})` : ""}`;
+  if (action === "cancel") {
+    if (!s.active) return { error: `${label} has already ended. Nothing to cancel.` };
+    if (!s.autorenew) return { error: `${label} already has auto-renew OFF. They won't be charged again; access ends ${longDate(onTrial ? s.trialEndAt : s.expiresAt)}.` };
+    if (lp && !process.env.STRIPE_WRITE_KEY) return { error: "LaunchPass cancellations aren't switched on yet (STRIPE_WRITE_KEY isn't set). Ask Asia." };
+    const until = longDate(onTrial ? s.trialEndAt : s.expiresAt);
+    return { text: `Turn OFF auto-renew on <b>${label}</b>${lp ? " (LaunchPass, in Stripe)" : " (Memberful)"}. They won't be charged again and keep access until <b>${until}</b>${onTrial ? " (end of their free trial)" : ""}. No refund is issued.` };
+  }
+  if (action === "extend") {
+    if (!Number.isInteger(days) || days < 1 || days > MAX_EXTEND_DAYS) return { error: `Set "Billing action days" to a whole number from 1 to ${MAX_EXTEND_DAYS} first.` };
+    if (lp) {
+      if (!process.env.STRIPE_WRITE_KEY) return { error: "LaunchPass changes aren't switched on yet (STRIPE_WRITE_KEY isn't set). Ask Asia." };
+      if (!onTrial) return { error: `${label} is a paid LaunchPass plan. Extending paid LaunchPass plans isn't available here; ask Asia.` };
+      const to = s.trialEndAt + days * 86400;
+      return { text: `Extend the free trial on <b>${label}</b> (LaunchPass) by <b>${days} day(s)</b>: trial now ends <b>${longDate(to)}</b> instead of ${longDate(s.trialEndAt)}. ${s.autorenew ? "Their first charge moves to that date." : "Auto-renew is off, so they still won't be charged."}`, newEnd: to };
+    }
+    const base = Math.max(s.expiresAt || 0, now);
+    const to = Math.floor(base + days * 86400);
+    const was = s.expiresAt ? longDate(s.expiresAt) : "no end date";
+    const charge = s.active && s.autorenew ? " Their next charge moves to that date too." : s.active ? " Auto-renew is off, so they won't be charged." : " This plan had ended, so this gives them access again without charging them.";
+    return { text: `Extend <b>${label}</b> (Memberful) by <b>${days} day(s)</b>: access now runs until <b>${longDate(to)}</b> (was ${was}).${charge}`, newEnd: to };
+  }
+  return { error: "Unknown action." };
+}
+
+// Recent successful payments in Stripe for this email (Memberful and LaunchPass both charge through
+// HDN's Stripe account), newest first
+async function recentPayments(email) {
+  const cust = await stripeGet(`/customers/search?${new URLSearchParams({ query: `email:'${email.replace(/'/g, "")}'`, limit: "10" })}`);
+  const charges = [];
+  for (const c of cust.data || []) {
+    const r = await stripeGet(`/charges?${new URLSearchParams({ customer: c.id, limit: "10" })}`);
+    for (const ch of r.data || []) if (ch.status === "succeeded" && ch.paid) charges.push(ch);
+  }
+  return charges.sort((a, b) => b.created - a.created).slice(0, 5);
+}
+
+function paymentLine(ch, i) {
+  const left = ch.amount - (ch.amount_refunded || 0);
+  const refunded = ch.amount_refunded ? (left > 0 ? `, ${usd(ch.amount_refunded)} already refunded` : ", FULLY REFUNDED already") : "";
+  const card = ch.payment_method_details?.card?.last4 ? `, card ending ${ch.payment_method_details.card.last4}` : "";
+  const what = ch.description || ch.calculated_statement_descriptor || "";
+  return `${i + 1}. ${usd(ch.amount)} on ${longDate(ch.created)}${what ? ` (${what})` : ""}${card}${refunded}${ch.disputed ? ", DISPUTED (don't refund, it's a chargeback)" : ""}`;
+}
+
+async function runRefund({ ticketId, confirm, email, pick, amountText, approved, say, who }) {
+  if (!process.env.STRIPE_WRITE_KEY) return say("Refunds aren't switched on yet (STRIPE_WRITE_KEY isn't set). Ask Asia. Nothing was refunded.");
+  const pays = await recentPayments(email);
+  if (!pays.length) return say(`No payments found in Stripe for ${email}. Nothing was refunded.`);
+  const list = pays.map(paymentLine).join("<br>");
+  const ch = pays[pick - 1];
+  if (!ch) return say(`"Billing action plan #" is ${pick}, but there are only ${pays.length} recent payment(s):<br>${list}<br><br>Nothing was refunded.`);
+  const left = ch.amount - (ch.amount_refunded || 0);
+  if (left <= 0) return say(`Payment #${pick} is already fully refunded.<br>${list}<br><br>Nothing was refunded.`);
+  if (ch.disputed) return say(`Payment #${pick} is under a chargeback. Don't refund it: the bank already took the money back. Nothing was refunded.`);
+  let cents = left;
+  if (String(amountText || "").trim()) {
+    cents = Math.round(Number(String(amountText).replace(/[$,\s]/g, "")) * 100);
+    if (!Number.isFinite(cents) || cents <= 0) return say(`"Refund amount" (${amountText}) isn't a dollar amount. Leave it blank for a full refund. Nothing was refunded.`);
+    if (cents > left) return say(`"Refund amount" is ${usd(cents)}, but only ${usd(left)} of payment #${pick} can still be refunded. Nothing was refunded.`);
+  }
+  const what = `Refund <b>${usd(cents)}</b>${cents < left ? " (partial)" : ""} of the ${usd(ch.amount)} payment on ${longDate(ch.created)} back to the card it came from. Banks usually show it in 5–10 business days. This can't be undone. It does <b>not</b> cancel their plan: use "Cancel auto-renew" too if they shouldn't be charged again.`;
+  const asiaNote = `<b>Has Asia reviewed and approved this refund?</b> Ask in the Honey Drip Support Team group chat and tag her first. Only after she approves, tick <b>"Refund approved by Asia"</b> on this ticket.`;
+  const subKey = `refund:${ch.id}:${cents}`;
+
+  if (!confirm) {
+    pendingBillingActions.set(ticketId, { action: "refund", subKey, days: 0, at: Date.now() });
+    return say(`${email}<br><b>Preview:</b> ${what}<br><br>Recent payments (pick with "Billing action plan #"):<br>${list}<br><br>${asiaNote}<br><br>Nothing has changed yet. Then set "Billing action" to <b>Confirm refund</b> within 30 minutes.`);
+  }
+  if (!approved) return say(`${asiaNote}<br><br>The box isn't ticked, so nothing was refunded.`);
+  const p = pendingBillingActions.get(ticketId);
+  if (!p || p.action !== "refund" || p.subKey !== subKey || Date.now() - p.at > 30 * 60 * 1000) {
+    return say(`No matching refund preview in the last 30 minutes (or the payment or amount changed since). Set "Billing action" to Preview refund first. Nothing was refunded.`);
+  }
+  pendingBillingActions.delete(ticketId);
+  const r = await stripeWrite("/refunds", {
+    charge: ch.id,
+    amount: String(cents),
+    reason: "requested_by_customer",
+    "metadata[hubspot_ticket]": String(ticketId),
+    "metadata[approved_by]": "Asia (box ticked on ticket)",
+    "metadata[done_by]": who,
+  });
+  await hubspot("PATCH", `/crm/v3/objects/tickets/${ticketId}`, { properties: { refund_approved_by_asia: "false", billing_action_refund_amount: "" } }).catch(() => {});
+  return say(`${email}: DONE. Refunded ${usd(r.amount)} (Stripe refund ${r.id}, status: ${r.status}) of the payment on ${longDate(ch.created)}. Approved-by-Asia box was ticked; it's been cleared for next time.`);
+}
+
+async function runBillingAction(ticketId, value, sourceId) {
+  const v = (value || "").toLowerCase();
+  const action = v.includes("refund") ? "refund" : v.includes("cancel") ? "cancel" : v.includes("extend") ? "extend" : null;
+  const confirm = v.startsWith("confirm");
+  if (!action) return;
+
+  const ticket = await hubspot("GET", `/crm/v3/objects/tickets/${ticketId}?properties=${BILLING_ACTION_PROPS.join(",")}&associations=contacts`);
+  const contactId = ticket.associations?.contacts?.results?.[0]?.id || null;
+  const who = await hubspotUserName(sourceId);
+  const days = Number(ticket.properties?.billing_action_days || 0);
+  const pick = Math.max(1, Number(ticket.properties?.billing_action_plan_number || 1));
+  const title = `Billing action: ${confirm ? "CONFIRM" : "preview"} ${{ cancel: "cancel auto-renew", extend: "extend access", refund: "refund" }[action]}`;
+  const say = (body) => addNote(ticketId, contactId, `<b>${title}</b> (by ${who})<br>${body}`);
+  const reset = () => hubspot("PATCH", `/crm/v3/objects/tickets/${ticketId}`, { properties: { billing_action: "" } });
+
+  try {
+    if (!contactId) return await say("This ticket has no contact, so I can't tell whose plan to change. Nothing was changed.");
+    const c = await hubspot("GET", `/crm/v3/objects/contacts/${contactId}?properties=email`);
+    const email = (c.properties?.email || "").trim().toLowerCase();
+    if (!email) return await say("The ticket's contact has no email. Nothing was changed.");
+
+    if (action === "refund") {
+      const approved = String(ticket.properties?.refund_approved_by_asia || "").toLowerCase() === "true";
+      return await runRefund({ ticketId, confirm, email, pick, amountText: ticket.properties?.billing_action_refund_amount, approved, say, who });
+    }
+
+    const m = await liveMemberForEmail(email);
+    if (!m) return await say(`No Memberful or LaunchPass account found for ${email}. Nothing was changed.`);
+
+    // Which plan: active ones first (newest first); for "extend", an ended plan can be picked too
+    const subs = sortSubs(m.subscriptions).filter((s) => s.active || action === "extend").slice(0, 5);
+    if (!subs.length) return await say(`${email} has no active plan. Nothing was changed.`);
+    const list = subs.map((s, i) => `${i + 1}. ${subLine(s)}${s.source === "LaunchPass" ? "" : ""}`).join("<br>");
+    const s = subs[pick - 1];
+    if (!s) return await say(`"Billing action plan #" is ${pick}, but ${email} only has ${subs.length} plan(s):<br>${list}<br><br>Nothing was changed.`);
+
+    const plan = planBillingAction(action, s, days);
+    if (plan.error) return await say(`${email}: ${plan.error}<br><br>Nothing was changed.`);
+
+    const subKey = subKeyOf(s);
+    const multi = subs.length > 1 ? `<br><br>They have ${subs.length} plans; this is #${pick}:<br>${list}<br>To pick another, set "Billing action plan #" and preview again.` : "";
+
+    if (!confirm) {
+      pendingBillingActions.set(ticketId, { action, subKey, days, at: Date.now() });
+      return await say(`${email}<br><b>Preview:</b> ${plan.text}${multi}<br><br>Nothing has changed yet. If this is right, set "Billing action" to <b>Confirm ${action === "cancel" ? "cancel auto-renew" : "extend access"}</b> within 30 minutes.`);
+    }
+
+    const p = pendingBillingActions.get(ticketId);
+    if (!p || p.action !== action || p.subKey !== subKey || p.days !== days || Date.now() - p.at > 30 * 60 * 1000) {
+      return await say(`No matching preview in the last 30 minutes (or the plan or days changed since). Set "Billing action" to Preview first. Nothing was changed.`);
+    }
+    pendingBillingActions.delete(ticketId);
+
+    // Do it
+    if (s.source === "LaunchPass") {
+      const params = action === "cancel"
+        ? { cancel_at_period_end: "true", "metadata[canceled_by]": `HubSpot ticket ${ticketId} (${who})` }
+        : { trial_end: String(plan.newEnd), proration_behavior: "none", "metadata[trial_extended_by]": `HubSpot ticket ${ticketId} (${who})` };
+      await stripeWrite(`/subscriptions/${s.stripeSubscriptionId}`, params);
+    } else {
+      const r = action === "cancel"
+        ? await memberful(SET_AUTORENEW, { id: s.id, autorenew: false })
+        : await memberful(CHANGE_EXPIRATION, { id: s.id, expiresAt: plan.newEnd });
+      if (r.errors) throw new Error(`Memberful: ${r.errors[0]?.message}`);
+    }
+
+    // Read it back so the note shows what's really there now, and refresh the ticket summary
+    const after = await liveMemberForEmail(email);
+    const now = (after?.subscriptions || []).find((x) => subKeyOf(x) === subKey);
+    await say(`${email}<br><b>DONE:</b> ${plan.text}<br><br>Now: ${now ? subLine(now) : "couldn't read it back, check it by hand"}`);
+    if (after && memberIndex.ready && after.source !== "LaunchPass") {
+      const idx = memberIndex.byId.get(after.id);
+      if (idx) memberIndex.byId.set(after.id, { ...idx, subscriptions: after.subscriptions.filter((x) => x.source !== "LaunchPass") });
+    }
+    await summarizeTicket(ticketId).catch(() => {});
+  } catch (e) {
+    console.error("Billing action failed:", e);
+    await say(`Something went wrong: ${String(e.message || e).slice(0, 300)}<br><br>Check the plan by hand before trying again; the change may or may not have gone through.`).catch(() => {});
+  } finally {
+    await reset().catch(() => {});
+  }
+}
+
 // HubSpot private app webhook: ticket.propertyChange on duplicate_cleanup
 app.post("/hubspot/duplicate-cleanup", (req, res) => {
   if (!verifyHubSpot(req)) return res.status(401).json({ error: "unauthorized" });
@@ -1208,6 +1454,10 @@ app.post("/hubspot/duplicate-cleanup", (req, res) => {
     if (e.subscriptionType === "ticket.creation") {
       // Merge into an existing open ticket first (same person = one ticket), then add the billing summary
       setTimeout(() => handleNewTicket(String(e.objectId)).catch((err) => console.error("New ticket handling failed:", err)), 8000);
+      continue;
+    }
+    if (e.propertyName === "billing_action") {
+      if (e.propertyValue) runBillingAction(String(e.objectId), e.propertyValue, e.sourceId).catch((err) => console.error("Billing action failed:", err));
       continue;
     }
     const mode = (e.propertyValue || "").toLowerCase();
