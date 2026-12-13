@@ -16,6 +16,8 @@
 //    needs the "Refund approved by Asia" box), each Preview then Confirm
 //  - Discord usernames (hourly): fills the HubSpot "Discord Username" contact property
 //    from each member's linked Discord ID, so agents can find members by username
+//  - Discord role auto fix (every 20 min): adds missing plan roles for active
+//    members (and Unlocked roles once configured); dry run unless ROLE_FIX_MODE=live
 //  - Trial sync (hourly): copies Memberful trial end dates to HubSpot contacts
 //    so a HubSpot workflow can send a reminder before the trial converts
 // Deploy on Railway. Env vars:
@@ -2896,5 +2898,328 @@ app.post("/reminder-call", async (req, res) => {
     res.status(500).json({ error: String(e.message || e) });
   }
 });
+
+// ---------------------------------------------------------------------------
+// Discord role auto fix (every 20 minutes, and after each hourly member refresh)
+// Memberful only pushes roles to Discord and sometimes misses one (for example,
+// trial -> paid doesn't update the role). This job compares Memberful with Discord
+// and fixes the gaps:
+//  1. Plan roles: a member with an ACTIVE Memberful subscription, a linked Discord
+//     account and no role for that plan gets the plan's role (the same role
+//     Memberful would give, so Memberful's own sync leaves it alone). Never removes
+//     plan roles: Memberful does that itself when a plan ends.
+//  2. Unlocked roles (optional, only once ROLE_FIX_UNLOCK_MAP is set): the roles
+//     that open the paid channels after the new-member tour. Added when the member
+//     has an active plan (and the onboarded role, if ROLE_FIX_ONBOARDED_ROLE is
+//     set); removed when they have no active plan. These roles must NOT be mapped
+//     to plans in Memberful, so Memberful never touches them.
+// Safe by default:
+//  - ROLE_FIX_MODE: "dry" (default) only reports what it would change,
+//    "live" changes roles, "off" does nothing.
+//  - Waits ROLE_FIX_GRACE_MIN (default 15) after a purchase so it doesn't race
+//    Memberful's own sync.
+//  - Caps per run: ROLE_FIX_MAX_ADDS (default 300), ROLE_FIX_MAX_REMOVES (default 25).
+//    Over the remove cap it removes nothing and sends an alert instead.
+//  - Skips a run if the member list is empty or stale.
+// Env: ROLE_FIX_BOT_TOKEN = a bot with Manage Roles whose top role sits ABOVE every
+//      role it gives (e.g. HD Mod). Falls back to DISCORD_BOT_TOKEN for reading.
+//      ROLE_FIX_UNLOCK_MAP = JSON, plan role name -> unlocked role name, e.g.
+//      {"All Access":"All Access - Unlocked","Live Trading":"Live Trading - Unlocked"}
+//      ROLE_FIX_ONBOARDED_ROLE = role name given when the tour is done (optional)
+//      ROLE_FIX_HUBSPOT_NOTES = "off" to skip notes on HubSpot contacts (live mode)
+// Admin (header x-admin-token):
+//   GET  /admin/role-fix/status       last run: what changed or would change
+//   POST /admin/role-fix/run          run now ({"mode":"dry"} to force a dry run)
+// ---------------------------------------------------------------------------
+
+const ROLE_FIX_EVERY_MS = 20 * 60 * 1000;
+const roleFix = { running: false, lastRun: null, lastMode: null, durationS: 0, checked: 0, adds: [], removes: [], skipped: [], errors: [], note: null };
+
+function roleFixMode() {
+  const m = String(process.env.ROLE_FIX_MODE || "dry").toLowerCase();
+  return ["off", "dry", "live"].includes(m) ? m : "dry";
+}
+function roleFixNum(name, dflt) {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) && n >= 0 ? n : dflt;
+}
+function roleFixUnlockMap() {
+  try {
+    const raw = process.env.ROLE_FIX_UNLOCK_MAP;
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    const map = new Map();
+    for (const [k, v] of Object.entries(obj || {})) if (k && v) map.set(String(k).toLowerCase(), String(v));
+    return map.size ? map : null;
+  } catch (e) {
+    roleFix.errors.push(`ROLE_FIX_UNLOCK_MAP is not valid JSON: ${e.message}`);
+    return null;
+  }
+}
+
+async function discordWrite(method, path, reason) {
+  const token = process.env.ROLE_FIX_BOT_TOKEN || process.env.DISCORD_BOT_TOKEN;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const r = await fetch(`https://discord.com/api/v10${path}`, {
+      method,
+      headers: { Authorization: `Bot ${token}`, "X-Audit-Log-Reason": encodeURIComponent(reason).slice(0, 500) },
+    });
+    if (r.status === 429) {
+      const wait = Number((await r.json().catch(() => ({}))).retry_after || 1);
+      await new Promise((res) => setTimeout(res, Math.min(wait, 10) * 1000));
+      continue;
+    }
+    return { status: r.status, body: r.status === 204 ? null : await r.json().catch(() => null) };
+  }
+  return { status: 429, body: null };
+}
+
+// Every guild role, name -> id (lowercased names)
+async function guildRolesByName() {
+  const { status, body } = await discordApi(`/guilds/${process.env.DISCORD_GUILD_ID}/roles`);
+  if (status !== 200 || !Array.isArray(body)) throw new Error(`Discord roles list -> ${status}`);
+  const byName = new Map();
+  const byId = new Map();
+  for (const r of body) { byName.set(String(r.name).toLowerCase(), r.id); byId.set(r.id, r.name); }
+  return { byName, byId };
+}
+
+// Discord member roles for the given user ids. Uses the bulk member list when the
+// bot is allowed to read it, otherwise looks members up one by one.
+async function guildMemberRoles(ids) {
+  const gid = process.env.DISCORD_GUILD_ID;
+  const wanted = new Set(ids);
+  const roles = new Map(); // id -> [roleIds]; missing = not in the server
+  if (discordNames.mode !== "one_by_one") {
+    let after = "0";
+    let ok = true;
+    for (let page = 0; page < 200; page++) {
+      const { status, body } = await discordApi(`/guilds/${gid}/members?limit=1000&after=${after}`);
+      if (status !== 200 || !Array.isArray(body)) { ok = false; break; }
+      for (const m of body) if (m.user?.id && wanted.has(m.user.id)) roles.set(m.user.id, m.roles || []);
+      if (body.length < 1000) break;
+      after = body[body.length - 1].user.id;
+    }
+    if (ok) return { roles, mode: "server_list" };
+    roles.clear();
+  }
+  for (const id of ids) {
+    const { status, body } = await discordApi(`/guilds/${gid}/members/${id}`);
+    if (status === 200) roles.set(id, body.roles || []);
+    else if (status !== 404) throw new Error(`Discord member ${id} -> ${status}`);
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  return { roles, mode: "one_by_one" };
+}
+
+async function noteOnContact(email, text) {
+  if (!email || !process.env.HUBSPOT_TOKEN || String(process.env.ROLE_FIX_HUBSPOT_NOTES).toLowerCase() === "off") return;
+  try {
+    const found = await hubspot("POST", "/crm/v3/objects/contacts/search", {
+      filterGroups: [{ filters: [{ propertyName: "email", operator: "EQ", value: email }] }], limit: 1, properties: ["email"],
+    });
+    const contactId = found?.results?.[0]?.id;
+    if (!contactId) return;
+    await hubspot("POST", "/crm/v3/objects/notes", {
+      properties: { hs_timestamp: new Date().toISOString(), hs_note_body: text },
+      associations: [{ to: { id: contactId }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: 202 }] }],
+    });
+  } catch (e) {
+    console.error("Role fix HubSpot note failed:", String(e.message || e).slice(0, 200));
+  }
+}
+
+async function roleFixAlert(text) {
+  const push = process.env.ALERT_NTFY_TOPIC;
+  if (!push) return;
+  await fetch(`https://ntfy.sh/${encodeURIComponent(push)}`, {
+    method: "POST", headers: { Title: "HDN Discord role fix", Priority: "high" }, body: text,
+  }).catch(() => {});
+}
+
+async function runRoleFix({ forceMode } = {}) {
+  const mode = forceMode || roleFixMode();
+  if (mode === "off") return { skipped: "ROLE_FIX_MODE is off" };
+  if (roleFix.running) return { skipped: "already running" };
+  if (!process.env.DISCORD_GUILD_ID || !(process.env.ROLE_FIX_BOT_TOKEN || process.env.DISCORD_BOT_TOKEN)) return { skipped: "Discord not configured" };
+  if (mode === "live" && !process.env.ROLE_FIX_BOT_TOKEN) return { skipped: "live mode needs ROLE_FIX_BOT_TOKEN (a bot with Manage Roles)" };
+  if (!memberIndex.ready || memberIndex.byId.size < 1000 || Date.now() - memberIndex.builtAt > 3 * 60 * 60 * 1000) {
+    return { skipped: "member list not ready or stale" };
+  }
+
+  roleFix.running = true;
+  const started = Date.now();
+  const adds = [], removes = [], skipped = [], errors = [];
+  roleFix.errors = [];
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const grace = roleFixNum("ROLE_FIX_GRACE_MIN", 15) * 60;
+    const unlockMap = roleFixUnlockMap();
+    const onboardedName = (process.env.ROLE_FIX_ONBOARDED_ROLE || "").trim().toLowerCase();
+    const { byName, byId } = await guildRolesByName();
+    const onboardedId = onboardedName ? byName.get(onboardedName) : null;
+    if (onboardedName && !onboardedId) errors.push(`Onboarded role "${process.env.ROLE_FIX_ONBOARDED_ROLE}" not found in the server`);
+    const unlockedIds = new Set();
+    if (unlockMap) for (const name of unlockMap.values()) {
+      const id = byName.get(name.toLowerCase());
+      if (id) unlockedIds.add(id); else errors.push(`Unlocked role "${name}" not found in the server`);
+    }
+
+    // Group Memberful accounts by linked Discord id (one Discord user can sit on
+    // several Memberful accounts, e.g. an old one and a new one)
+    const byDiscord = new Map(); // discordId -> { emails:Set, planRoleNames:Set, active:boolean, recentEnd:boolean }
+    for (const raw of memberIndex.byId.values()) {
+      if (!raw.discordUserId) continue;
+      const id = String(raw.discordUserId);
+      const m = withLaunchPass(raw);
+      const g = byDiscord.get(id) || { emails: new Set(), planRoleNames: new Set(), active: false, recentEnd: false, settled: true };
+      if (m.email) g.emails.add(String(m.email).toLowerCase());
+      for (const s of m.subscriptions || []) {
+        if (s.active) {
+          g.active = true;
+          // Only Memberful plans get plan roles (LaunchPass has its own Discord bot)
+          if (s.source !== "LaunchPass") {
+            const activated = s.activatedAt || s.createdAt || 0;
+            if (now - activated < grace) g.settled = false;
+            const expected = expectedRolesForPlan(s.plan?.name);
+            if (expected.length) g.planRoleNames.add(expected.join("|"));
+          }
+        } else if (s.expiresAt && now - s.expiresAt < 14 * 86400) g.recentEnd = true;
+      }
+      byDiscord.set(id, g);
+    }
+
+    // Who to look at in Discord: everyone active, plus (for unlocked roles) anyone whose plan just ended
+    const ids = [...byDiscord.entries()].filter(([, g]) => g.active || (unlockMap && g.recentEnd)).map(([id]) => id);
+    const { roles: memberRoles, mode: listMode } = await guildMemberRoles(ids);
+    roleFix.checked = ids.length;
+
+    for (const id of ids) {
+      const g = byDiscord.get(id);
+      const have = memberRoles.get(id);
+      if (!have) continue; // not in the server: nothing to fix here (#get-access / nudges cover that)
+      const haveSet = new Set(have);
+      const who = [...g.emails][0] || "";
+
+      if (g.active && !g.settled) { skipped.push({ discordId: id, email: who, reason: "bought in the last few minutes, waiting for Memberful" }); continue; }
+
+      // 1. Plan roles
+      const wantedPlanIds = new Set();
+      for (const group of g.planRoleNames) {
+        const names = group.split("|");
+        const ids2 = names.map((n) => byName.get(n.toLowerCase())).filter(Boolean);
+        if (!ids2.length) { skipped.push({ discordId: id, email: who, reason: `no Discord role named ${names.join(" or ")}` }); continue; }
+        ids2.forEach((r) => wantedPlanIds.add(r));
+        if (!ids2.some((r) => haveSet.has(r))) adds.push({ discordId: id, email: who, roleId: ids2[0], role: byId.get(ids2[0]), kind: "plan" });
+      }
+
+      // 2. Unlocked roles
+      if (unlockMap) {
+        const wantUnlocked = new Set();
+        const onboarded = !onboardedId || haveSet.has(onboardedId);
+        if (g.active && onboarded) {
+          for (const pr of wantedPlanIds) {
+            const uName = unlockMap.get(String(byId.get(pr)).toLowerCase());
+            const uId = uName && byName.get(uName.toLowerCase());
+            if (uId) wantUnlocked.add(uId);
+          }
+          for (const u of wantUnlocked) if (!haveSet.has(u)) adds.push({ discordId: id, email: who, roleId: u, role: byId.get(u), kind: "unlocked" });
+        }
+        if (!g.active) {
+          for (const u of unlockedIds) if (haveSet.has(u)) removes.push({ discordId: id, email: who, roleId: u, role: byId.get(u), kind: "unlocked" });
+        }
+      }
+    }
+
+    const maxAdds = roleFixNum("ROLE_FIX_MAX_ADDS", 300);
+    const maxRemoves = roleFixNum("ROLE_FIX_MAX_REMOVES", 25);
+    let doAdds = adds, doRemoves = removes;
+    if (adds.length > maxAdds) {
+      roleFix.note = `${adds.length} roles to add is over the cap of ${maxAdds}; adding the first ${maxAdds} this run.`;
+      doAdds = adds.slice(0, maxAdds);
+    } else roleFix.note = null;
+    if (removes.length > maxRemoves) {
+      const msg = `${removes.length} Unlocked roles would be removed, over the safety cap of ${maxRemoves}. Removed none. Check /admin/role-fix/status.`;
+      roleFix.note = (roleFix.note ? roleFix.note + " " : "") + msg;
+      doRemoves = [];
+      if (mode === "live") await roleFixAlert(msg);
+    }
+
+    if (mode === "live") {
+      const gid = process.env.DISCORD_GUILD_ID;
+      for (const a of doAdds) {
+        const r = await discordWrite("PUT", `/guilds/${gid}/members/${a.discordId}/roles/${a.roleId}`, `Role auto fix: active Memberful plan (${a.email || "member"})`);
+        a.result = r.status === 204 ? "added" : `failed (${r.status}${r.body?.message ? `: ${r.body.message}` : ""})`;
+        if (r.status === 204) await noteOnContact(a.email, `Discord role auto fix: added the <b>${a.role}</b> role (they have an active plan but were missing it).`);
+        await new Promise((res) => setTimeout(res, 250));
+      }
+      for (const d of doRemoves) {
+        const r = await discordWrite("DELETE", `/guilds/${gid}/members/${d.discordId}/roles/${d.roleId}`, `Role auto fix: no active plan (${d.email || "member"})`);
+        d.result = r.status === 204 ? "removed" : `failed (${r.status}${r.body?.message ? `: ${r.body.message}` : ""})`;
+        if (r.status === 204) await noteOnContact(d.email, `Discord role auto fix: removed the <b>${d.role}</b> role (no active plan).`);
+        await new Promise((res) => setTimeout(res, 250));
+      }
+    } else {
+      for (const a of doAdds) a.result = "would add";
+      for (const d of doRemoves) d.result = "would remove";
+    }
+
+    roleFix.adds = adds;
+    roleFix.removes = removes;
+    roleFix.skipped = skipped.slice(0, 200);
+    roleFix.errors = errors;
+    roleFix.listMode = listMode;
+    console.log(`Role fix (${mode}, ${listMode}): checked ${ids.length} linked members; ${adds.length} to add, ${removes.length} to remove, ${skipped.length} skipped`);
+  } catch (e) {
+    roleFix.errors = [...errors, String(e.message || e).slice(0, 300)];
+    console.error("Role fix failed:", e);
+  } finally {
+    roleFix.running = false;
+    roleFix.lastRun = new Date().toISOString();
+    roleFix.lastMode = mode;
+    roleFix.durationS = Math.round((Date.now() - started) / 1000);
+  }
+  return { mode, adds: roleFix.adds.length, removes: roleFix.removes.length };
+}
+
+// First run 10 minutes after start (once the member list is built)
+setTimeout(() => runRoleFix().catch((e) => console.error("Role fix failed:", e)), 10 * 60 * 1000);
+
+// Between the hourly full refreshes, pick up new members, then run the fix
+setInterval(async () => {
+  if (roleFixMode() === "off") return;
+  try { await refreshMemberIndex({ full: false }); } catch {}
+  await runRoleFix().catch((e) => console.error("Role fix failed:", e));
+}, ROLE_FIX_EVERY_MS);
+
+function roleFixSummary(list) {
+  const counts = {};
+  for (const x of list) counts[x.role] = (counts[x.role] || 0) + 1;
+  return counts;
+}
+
+app.get("/admin/role-fix/status", (req, res) => {
+  if (!adminOk(req)) return res.status(401).json({ error: "unauthorized" });
+  const limit = Math.min(Number(req.query.limit) || 50, 1000);
+  res.json({
+    mode_setting: roleFixMode(), last_run: roleFix.lastRun, last_run_mode: roleFix.lastMode, running: roleFix.running,
+    duration_s: roleFix.durationS, discord_list_mode: roleFix.listMode || null, linked_members_checked: roleFix.checked,
+    adds: roleFix.adds.length, adds_by_role: roleFixSummary(roleFix.adds),
+    removes: roleFix.removes.length, removes_by_role: roleFixSummary(roleFix.removes),
+    note: roleFix.note, errors: roleFix.errors,
+    add_list: roleFix.adds.slice(0, limit), remove_list: roleFix.removes.slice(0, limit), skipped: roleFix.skipped.slice(0, limit),
+  });
+});
+
+app.post("/admin/role-fix/run", async (req, res) => {
+  if (!adminOk(req)) return res.status(401).json({ error: "unauthorized" });
+  let body = {};
+  try { body = JSON.parse(Buffer.isBuffer(req.body) ? req.body.toString("utf-8") : JSON.stringify(req.body || {})); } catch {}
+  const forceMode = body.mode === "dry" ? "dry" : undefined;
+  if (roleFix.running) return res.status(409).json({ error: "already running" });
+  runRoleFix({ forceMode }).catch((e) => console.error("Role fix failed:", e));
+  res.json({ started: true, mode: forceMode || roleFixMode(), check: "GET /admin/role-fix/status" });
+});
+
 
 app.listen(process.env.PORT || 3000);
