@@ -192,7 +192,9 @@ async function refreshDiscordNamesOneByOne(ids) {
   const due = ids.filter((id) => now - (discordNames.checkedAt.get(id) || 0) > DISCORD_NAME_RECHECK_MS)
     .slice(0, DISCORD_NAME_LOOKUPS_PER_RUN);
   let found = 0;
+  const stopAt = Date.now() + 50 * 60 * 1000; // finish well before the next hourly run
   for (const id of due) {
+    if (Date.now() > stopAt) break;
     try {
       let { status, body } = await discordApi(`/guilds/${gid}/members/${id}`);
       let name = status === 200 ? body?.user?.username : null;
@@ -805,7 +807,12 @@ app.post("/admin/launchpass-sync", async (req, res) => {
 async function refreshAndSyncBilling() {
   await refreshMemberIndex({ full: true });
   await refreshLaunchPassIndex();
-  if (memberIndex.ready) await refreshDiscordNames();
+  // Runs in the background (Discord lookups are slow) so billing isn't held up;
+  // usernames found this hour are written on the next hourly sync
+  if (memberIndex.ready && !discordNames.running) {
+    discordNames.running = true;
+    refreshDiscordNames().finally(() => { discordNames.running = false; });
+  }
   if (memberIndex.ready) await syncBillingToHubSpot().catch((e) => console.error("Billing sync failed:", e));
   if (MERGE.enabled) await sweepDuplicateTickets().catch((e) => console.error("Duplicate ticket sweep failed:", e));
   if (memberIndex.ready) await refreshOpenTicketSummaries().catch((e) => console.error("Ticket summaries failed:", e));
@@ -2013,7 +2020,7 @@ app.post("/admin/backlog-reply", async (req, res) => {
 
 app.get("/admin/discord-usernames/status", (req, res) => {
   if (!adminOk(req)) return res.status(401).json({ error: "unauthorized" });
-  res.json({ mode: discordNames.mode, lastRun: discordNames.lastRun, linkedMembersWithUsername: discordNames.lastCount, cached: discordNames.byId.size, error: discordNames.error });
+  res.json({ running: !!discordNames.running, mode: discordNames.mode, lastRun: discordNames.lastRun, linkedMembersWithUsername: discordNames.lastCount, cached: discordNames.byId.size, error: discordNames.error });
 });
 
 app.get("/admin/backlog-reply/status", (req, res) => {
