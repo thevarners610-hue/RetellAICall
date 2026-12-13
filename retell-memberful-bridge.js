@@ -2928,6 +2928,8 @@ app.post("/reminder-call", async (req, res) => {
 //  - Caps per run: ROLE_FIX_MAX_ADDS (default 300), ROLE_FIX_MAX_REMOVES (default 25).
 //    Over the remove cap it removes nothing and sends an alert instead.
 //  - Skips a run if the member list is empty or stale.
+//  - Without the bulk member list it looks up ROLE_FIX_LOOKUPS_PER_RUN (default 2500)
+//    members a run: new or changed plans first, so new buyers are covered quickly.
 // Env: ROLE_FIX_BOT_TOKEN = a bot with Manage Roles whose top role sits ABOVE every
 //      role it gives (e.g. HD Mod). Falls back to DISCORD_BOT_TOKEN for reading.
 //      ROLE_FIX_UNLOCK_MAP = JSON, plan role name -> unlocked role name, e.g.
@@ -2992,12 +2994,15 @@ async function guildRolesByName() {
 }
 
 // Discord member roles for the given user ids. Uses the bulk member list when the
-// bot is allowed to read it, otherwise looks members up one by one.
-async function guildMemberRoles(ids) {
+// bot is allowed to read it. Otherwise it looks members up one by one, which is slow
+// (~21k members), so it keeps a cache: each run looks up new or changed members first,
+// then anyone flagged last time, then the oldest checks, up to ROLE_FIX_LOOKUPS_PER_RUN.
+const roleCache = new Map(); // discordId -> { roles: [roleIds] | null (not in server), sig, checkedAt, flagged }
+async function guildMemberRoles(ids, sigs) {
   const gid = process.env.DISCORD_GUILD_ID;
   const wanted = new Set(ids);
-  const roles = new Map(); // id -> [roleIds]; missing = not in the server
   if (discordNames.mode !== "one_by_one") {
+    const roles = new Map();
     let after = "0";
     let ok = true;
     for (let page = 0; page < 200; page++) {
@@ -3007,16 +3012,35 @@ async function guildMemberRoles(ids) {
       if (body.length < 1000) break;
       after = body[body.length - 1].user.id;
     }
-    if (ok) return { roles, mode: "server_list" };
-    roles.clear();
+    if (ok) {
+      const now = Date.now();
+      for (const id of ids) roleCache.set(id, { roles: roles.get(id) || null, sig: sigs.get(id), checkedAt: now, flagged: false });
+      return { roles, mode: "server_list", looked_up: ids.length };
+    }
   }
-  for (const id of ids) {
+  const perRun = roleFixNum("ROLE_FIX_LOOKUPS_PER_RUN", 2500);
+  const rank = (id) => {
+    const c = roleCache.get(id);
+    if (!c || c.sig !== sigs.get(id)) return 0; // new or plan changed
+    if (c.flagged) return 1;                    // needed a fix last time
+    return 2;                                   // routine re-check, oldest first
+  };
+  const order = [...ids].sort((a, b) => (rank(a) - rank(b)) || ((roleCache.get(a)?.checkedAt || 0) - (roleCache.get(b)?.checkedAt || 0)));
+  const due = order.slice(0, perRun);
+  for (const id of due) {
     const { status, body } = await discordApi(`/guilds/${gid}/members/${id}`);
-    if (status === 200) roles.set(id, body.roles || []);
-    else if (status !== 404) throw new Error(`Discord member ${id} -> ${status}`);
-    await new Promise((r) => setTimeout(r, 120));
+    if (status === 200) roleCache.set(id, { roles: body.roles || [], sig: sigs.get(id), checkedAt: Date.now(), flagged: false });
+    else if (status === 404) roleCache.set(id, { roles: null, sig: sigs.get(id), checkedAt: Date.now(), flagged: false });
+    else throw new Error(`Discord member ${id} -> ${status}`);
+    await new Promise((r) => setTimeout(r, 60));
   }
-  return { roles, mode: "one_by_one" };
+  // Answer from the cache, but only for members whose plan hasn't changed since their last check
+  const roles = new Map();
+  for (const id of ids) {
+    const c = roleCache.get(id);
+    if (c && c.roles && c.sig === sigs.get(id)) roles.set(id, c.roles);
+  }
+  return { roles, mode: "one_by_one", looked_up: due.length, not_yet_checked: ids.filter((id) => !roleCache.has(id)).length };
 }
 
 async function noteOnContact(email, text) {
@@ -3098,7 +3122,10 @@ async function runRoleFix({ forceMode } = {}) {
 
     // Who to look at in Discord: everyone active, plus (for unlocked roles) anyone whose plan just ended
     const ids = [...byDiscord.entries()].filter(([, g]) => g.active || (unlockMap && g.recentEnd)).map(([id]) => id);
-    const { roles: memberRoles, mode: listMode } = await guildMemberRoles(ids);
+    const sigs = new Map(ids.map((id) => { const g = byDiscord.get(id); return [id, `${g.active ? 1 : 0}:${[...g.planRoleNames].sort().join(",")}`]; }));
+    const { roles: memberRoles, mode: listMode, looked_up, not_yet_checked } = await guildMemberRoles(ids, sigs);
+    roleFix.lookedUp = looked_up;
+    roleFix.notYetChecked = not_yet_checked || 0;
     roleFix.checked = ids.length;
 
     for (const id of ids) {
@@ -3171,12 +3198,21 @@ async function runRoleFix({ forceMode } = {}) {
       for (const d of doRemoves) d.result = "would remove";
     }
 
+    // Flag anyone needing a fix so they're re-checked first next run; update the cache after live writes
+    for (const x of [...adds, ...removes]) {
+      const c = roleCache.get(x.discordId);
+      if (!c) continue;
+      c.flagged = true;
+      if (x.result === "added" && c.roles && !c.roles.includes(x.roleId)) c.roles.push(x.roleId);
+      if (x.result === "removed" && c.roles) c.roles = c.roles.filter((r) => r !== x.roleId);
+    }
+
     roleFix.adds = adds;
     roleFix.removes = removes;
     roleFix.skipped = skipped.slice(0, 200);
     roleFix.errors = errors;
     roleFix.listMode = listMode;
-    console.log(`Role fix (${mode}, ${listMode}): checked ${ids.length} linked members; ${adds.length} to add, ${removes.length} to remove, ${skipped.length} skipped`);
+    console.log(`Role fix (${mode}, ${listMode}): ${ids.length} linked members, looked up ${looked_up}, not yet checked ${not_yet_checked || 0}; ${adds.length} to add, ${removes.length} to remove, ${skipped.length} skipped`);
   } catch (e) {
     roleFix.errors = [...errors, String(e.message || e).slice(0, 300)];
     console.error("Role fix failed:", e);
@@ -3210,7 +3246,8 @@ app.get("/admin/role-fix/status", (req, res) => {
   const limit = Math.min(Number(req.query.limit) || 50, 1000);
   res.json({
     mode_setting: roleFixMode(), last_run: roleFix.lastRun, last_run_mode: roleFix.lastMode, running: roleFix.running,
-    duration_s: roleFix.durationS, discord_list_mode: roleFix.listMode || null, linked_members_checked: roleFix.checked,
+    duration_s: roleFix.durationS, discord_list_mode: roleFix.listMode || null, linked_members: roleFix.checked,
+    looked_up_last_run: roleFix.lookedUp ?? null, not_yet_checked: roleFix.notYetChecked ?? null,
     adds: roleFix.adds.length, adds_by_role: roleFixSummary(roleFix.adds),
     removes: roleFix.removes.length, removes_by_role: roleFixSummary(roleFix.removes),
     note: roleFix.note, errors: roleFix.errors,
