@@ -14,6 +14,8 @@
 //    sync, ticket billing summaries, the HDN Membership object and Riya's lookup
 //  - Billing actions on tickets: cancel auto-renew, extend access, refund (refund
 //    needs the "Refund approved by Asia" box), each Preview then Confirm
+//  - Discord usernames (hourly): fills the HubSpot "Discord Username" contact property
+//    from each member's linked Discord ID, so agents can find members by username
 //  - Trial sync (hourly): copies Memberful trial end dates to HubSpot contacts
 //    so a HubSpot workflow can send a reminder before the trial converts
 // Deploy on Railway. Env vars:
@@ -155,6 +157,87 @@ async function roleNames(ids) {
   }
   return ids.map((id) => discordRoles.byId.get(id) || id);
 }
+// ---- Discord usernames for HubSpot (so agents can find a member by Discord username) ----
+// Memberful only stores the Discord user ID. Each hourly run maps IDs to current usernames:
+// first by paging the server's member list (needs the bot's "Server Members" intent);
+// if that's not allowed, by looking up members one at a time (capped per run, cached).
+const discordNames = { byId: new Map(), checkedAt: new Map(), mode: null, lastRun: null, lastCount: 0, error: null };
+const DISCORD_NAME_RECHECK_MS = 24 * 60 * 60 * 1000;
+const DISCORD_NAME_LOOKUPS_PER_RUN = 1500;
+
+async function refreshDiscordNamesFromServerList() {
+  const gid = process.env.DISCORD_GUILD_ID;
+  let after = "0", pages = 0, count = 0;
+  const seen = new Map();
+  while (pages < 500) {
+    const { status, body } = await discordApi(`/guilds/${gid}/members?limit=1000&after=${after}`);
+    if (status !== 200 || !Array.isArray(body)) return { ok: false, status };
+    pages++;
+    for (const mem of body) {
+      if (mem.user?.id && mem.user.username) { seen.set(mem.user.id, mem.user.username); count++; }
+    }
+    if (body.length < 1000) break;
+    after = body[body.length - 1].user.id;
+  }
+  const now = Date.now();
+  for (const [id, name] of seen) { discordNames.byId.set(id, name); discordNames.checkedAt.set(id, now); }
+  return { ok: true, count };
+}
+
+async function refreshDiscordNamesOneByOne(ids) {
+  const gid = process.env.DISCORD_GUILD_ID;
+  const now = Date.now();
+  const due = ids.filter((id) => now - (discordNames.checkedAt.get(id) || 0) > DISCORD_NAME_RECHECK_MS)
+    .slice(0, DISCORD_NAME_LOOKUPS_PER_RUN);
+  let found = 0;
+  for (const id of due) {
+    try {
+      let { status, body } = await discordApi(`/guilds/${gid}/members/${id}`);
+      let name = status === 200 ? body?.user?.username : null;
+      if (status === 404) {
+        // Not in the server any more: still get their username from their Discord profile
+        const u = await discordApi(`/users/${id}`);
+        if (u.status === 200) name = u.body?.username || null;
+      }
+      if (status === 200 || status === 404) discordNames.checkedAt.set(id, Date.now());
+      if (name) { discordNames.byId.set(id, name); found++; }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  return { checked: due.length, found };
+}
+
+async function refreshDiscordNames() {
+  if (!process.env.DISCORD_BOT_TOKEN || !process.env.DISCORD_GUILD_ID) return;
+  // Only members the billing sync writes to HubSpot (active, or ended within 120 days)
+  const cutoff = Date.now() / 1000 - 120 * 86400;
+  const ids = [...new Set([...allBillingMembers()].filter((m) => {
+    const sub = primarySub(m);
+    return m.discordUserId && sub && (sub.active || (sub.expiresAt && sub.expiresAt > cutoff));
+  }).map((m) => String(m.discordUserId)))];
+  try {
+    let result;
+    if (discordNames.mode !== "one_by_one") {
+      result = await refreshDiscordNamesFromServerList();
+      if (result.ok) discordNames.mode = "server_list";
+      else { console.log(`Discord member list not allowed (${result.status}); looking members up one by one`); discordNames.mode = "one_by_one"; }
+    }
+    if (discordNames.mode === "one_by_one") result = await refreshDiscordNamesOneByOne(ids);
+    else {
+      // Linked accounts that left the server: fill those from their Discord profile
+      const missing = ids.filter((id) => !discordNames.byId.has(id));
+      await refreshDiscordNamesOneByOne(missing);
+    }
+    discordNames.lastRun = new Date().toISOString();
+    discordNames.lastCount = ids.filter((id) => discordNames.byId.has(id)).length;
+    discordNames.error = null;
+    console.log(`Discord usernames: ${discordNames.lastCount} of ${ids.length} linked members known (${discordNames.mode})`);
+  } catch (e) {
+    discordNames.error = String(e.message || e).slice(0, 300);
+    console.error("Discord username refresh failed:", discordNames.error);
+  }
+}
+
 // Which Discord role(s) each Memberful plan should give (matched by role NAME, so role IDs don't matter)
 function expectedRolesForPlan(planName) {
   const n = (planName || "").toLowerCase();
@@ -720,6 +803,7 @@ app.post("/admin/launchpass-sync", async (req, res) => {
 async function refreshAndSyncBilling() {
   await refreshMemberIndex({ full: true });
   await refreshLaunchPassIndex();
+  if (memberIndex.ready) await refreshDiscordNames();
   if (memberIndex.ready) await syncBillingToHubSpot().catch((e) => console.error("Billing sync failed:", e));
   if (MERGE.enabled) await sweepDuplicateTickets().catch((e) => console.error("Duplicate ticket sweep failed:", e));
   if (memberIndex.ready) await refreshOpenTicketSummaries().catch((e) => console.error("Ticket summaries failed:", e));
@@ -770,6 +854,9 @@ function billingFacts(m) {
     hdn_access_ends: (onTrial ? sub.trialEndAt : sub.expiresAt) ? String(prDateMs(onTrial ? sub.trialEndAt : sub.expiresAt)) : "",
     hdn_member_since: firstSub ? String(prDateMs(firstSub)) : "",
     hdn_discord_user_id: m.discordUserId ? String(m.discordUserId) : "",
+    // Only written when we know it, so a username a member typed on a form isn't wiped
+    ...(m.discordUserId && discordNames.byId.get(String(m.discordUserId))
+      ? { discord_username: discordNames.byId.get(String(m.discordUserId)) } : {}),
     // Keep the older Memberful properties current too, since existing lists and
     // marketing-status workflows still use them (the old Zaps that wrote them are off).
     // Left alone when the main plan is a LaunchPass one, so Memberful-only lists don't change.
@@ -1920,6 +2007,11 @@ app.post("/admin/backlog-reply", async (req, res) => {
   } catch (e) {
     res.status(500).json({ error: String(e.message || e) });
   }
+});
+
+app.get("/admin/discord-usernames/status", (req, res) => {
+  if (!adminOk(req)) return res.status(401).json({ error: "unauthorized" });
+  res.json({ mode: discordNames.mode, lastRun: discordNames.lastRun, linkedMembersWithUsername: discordNames.lastCount, cached: discordNames.byId.size, error: discordNames.error });
 });
 
 app.get("/admin/backlog-reply/status", (req, res) => {
