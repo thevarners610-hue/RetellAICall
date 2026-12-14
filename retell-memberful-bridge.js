@@ -255,17 +255,25 @@ async function refreshDiscordNames() {
 
 // Which Discord role(s) each Memberful plan should give (matched by role NAME, so role IDs don't matter)
 function expectedRolesForPlan(planName) {
+  // Roles Memberful actually gives each plan (checked against the server, Dec 2026). Any one of
+  // the listed roles counts as "has the role"; the first is the one the auto fix would add.
   const n = (planName || "").toLowerCase();
   const yearly = /year|\(y\)/.test(n);
   const trial = /trial/.test(n);
-  if (/mentee|mentorship/.test(n)) return /all access/.test(n) ? ["Mentee + All Access (Y)"] : ["Mentee + Live (Y)"];
-  if (/all access/.test(n)) return yearly ? ["All Access (Y)", "All Access"] : ["All Access"];
+  if (/mentee|mentorship/.test(n)) return /all access/.test(n) ? ["Mentee + All Access (Y)", "All Access (Y)"] : ["Mentee + Live (Y)", "Mentees"];
+  if (/all access/.test(n)) {
+    if (/instant alerts|sms/.test(n)) return ["All Access + Instant Alerts", "All Access", "All Access (Y)"];
+    return yearly ? ["All Access (Y)", "All Access", "All Access + Instant Alerts"] : ["All Access", "All Access + Instant Alerts", "All Access (Y)"];
+  }
   if (/real estate/.test(n)) return ["Real Estate + Options"];
   if (/university/.test(n)) return ["Honey Drip University"];
   if (/sports/.test(n)) return /option/.test(n) ? ["Sports + Options"] : ["Sports Bettors", "Sports (T)"];
-  if (/live trading/.test(n)) return yearly ? ["Live Trading (Y)"] : trial ? ["Live Trading (T)"] : ["Live Trading"];
+  if (/live trading/.test(n)) {
+    if (/add-?on/.test(n)) return ["Add On", "Live Trading (Y)"];
+    return yearly ? ["Live Trading (Y)"] : trial ? ["Live Trading (T)", "Live Trading"] : ["Live Trading"];
+  }
   if (/free trial/.test(n)) return ["Free Trial"];
-  if (/option/.test(n)) return yearly ? ["Options (Y)"] : trial ? ["Options (T)"] : ["PREMIUM_MEMBERS"];
+  if (/option/.test(n)) return yearly ? ["Options (Y)"] : trial ? ["Options (T)", "PREMIUM_MEMBERS"] : ["PREMIUM_MEMBERS"];
   return [];
 }
 
@@ -3332,6 +3340,12 @@ async function runRoleFix({ forceMode } = {}) {
     }
 
     // Who to look at in Discord: everyone active, plus (for unlocked roles) anyone whose plan just ended
+    let notInServer = 0;
+    let activeNoDiscord = 0;
+    for (const raw of memberIndex.byId.values()) {
+      if (raw.discordUserId) continue;
+      if ((withLaunchPass(raw).subscriptions || []).some((x) => x.active && x.source !== "LaunchPass")) activeNoDiscord++;
+    }
     const ids = [...byDiscord.entries()].filter(([, g]) => g.active || (unlockMap && g.recentEnd)).map(([id]) => id);
     const sigs = new Map(ids.map((id) => { const g = byDiscord.get(id); return [id, `${g.active ? 1 : 0}:${[...g.planRoleNames].sort().join(",")}`]; }));
     const { roles: memberRoles, mode: listMode, looked_up, not_yet_checked } = await guildMemberRoles(ids, sigs);
@@ -3342,7 +3356,7 @@ async function runRoleFix({ forceMode } = {}) {
     for (const id of ids) {
       const g = byDiscord.get(id);
       const have = memberRoles.get(id);
-      if (!have) continue; // not in the server: nothing to fix here (#get-access / nudges cover that)
+      if (!have) { if (g.active && listMode === "server_list") notInServer++; continue; } // not in the server (#get-access / nudges cover that)
       const haveSet = new Set(have);
       const who = [...g.emails][0] || "";
 
@@ -3425,6 +3439,8 @@ async function runRoleFix({ forceMode } = {}) {
     roleFix.errors = errors;
     roleFix.listMode = listMode;
     console.log(`Role fix (${mode}, ${listMode}): ${ids.length} linked members, looked up ${looked_up}, not yet checked ${not_yet_checked || 0}; ${adds.length} to add, ${removes.length} to remove, ${skipped.length} skipped`);
+    console.log(`Role fix access gaps: ${activeNoDiscord} active Memberful members have no Discord linked; ${listMode === "server_list" ? notInServer : "?"} linked but not in the server`);
+    roleFix.activeNoDiscord = activeNoDiscord; roleFix.notInServer = notInServer;
     const byRole = {};
     for (const a of adds) byRole[a.role] = (byRole[a.role] || 0) + 1;
     if (adds.length) console.log(`Role fix by role: ${JSON.stringify(byRole)}`);
