@@ -63,7 +63,7 @@ async function verifyRetell(req, res, next) {
   next();
 }
 
-async function memberful(query, variables) {
+async function memberful(query, variables, attempt = 0) {
   const r = await fetch(MEMBERFUL_URL, {
     method: "POST",
     headers: {
@@ -73,7 +73,17 @@ async function memberful(query, variables) {
     },
     body: JSON.stringify({ query, variables }),
   });
-  return r.json();
+  const text = await r.text();
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    // Memberful sometimes answers with an HTML error page (rate limit / hiccup): wait and retry
+    if (attempt < 4) {
+      await new Promise((res) => setTimeout(res, (attempt + 1) * 15000));
+      return memberful(query, variables, attempt + 1);
+    }
+    throw new Error(`Memberful returned ${r.status} non-JSON after ${attempt + 1} tries: ${text.slice(0, 80)}`);
+  }
 }
 
 // Confirm field names in Memberful's API Explorer before going live
