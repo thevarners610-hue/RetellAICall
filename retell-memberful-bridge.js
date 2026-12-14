@@ -33,6 +33,7 @@
 
 import crypto from "node:crypto";
 import express from "express";
+import pg from "pg";
 import Retell from "retell-sdk";
 
 // retell-sdk v6 verify() needs the Web Crypto API on globalThis (missing on Node 18)
@@ -802,18 +803,132 @@ app.post("/admin/launchpass-sync", async (req, res) => {
 });
 
 // Build at startup, pick up new members hourly, full rebuild every 24 hours
+
+// ---------------------------------------------------------------------------
+// Saved state (Postgres, optional: DATABASE_URL). Lets a restart pick up where it left off
+// instead of starting from nothing: the member list (ready in seconds, not ~20 minutes),
+// what was last sent to HubSpot (no re-push of ~30k contacts), auto-renew-off tracking,
+// and Discord usernames. Without DATABASE_URL everything works as before.
+// ---------------------------------------------------------------------------
+const db = process.env.DATABASE_URL
+  ? new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 3, ssl: /sslmode=require/.test(process.env.DATABASE_URL) ? { rejectUnauthorized: false } : undefined })
+  : null;
+const memberHashes = new Map(); // member id -> hash of what's saved
+const md5 = (s) => crypto.createHash("md5").update(s).digest("hex");
+
+async function dbInit() {
+  await db.query(`CREATE TABLE IF NOT EXISTS bridge_state (key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
+  await db.query(`CREATE TABLE IF NOT EXISTS bridge_members (id TEXT PRIMARY KEY, data JSONB NOT NULL, hash TEXT NOT NULL)`);
+}
+async function saveState(key, value) {
+  if (!db) return;
+  try {
+    await db.query(
+      `INSERT INTO bridge_state (key, value, updated_at) VALUES ($1, $2, now())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [key, JSON.stringify(value)]
+    );
+  } catch (e) { console.error(`Saved state: couldn't save ${key}:`, String(e.message || e).slice(0, 200)); }
+}
+async function loadState(key) {
+  const r = await db.query(`SELECT value, updated_at FROM bridge_state WHERE key = $1`, [key]);
+  return r.rows[0] || null;
+}
+
+async function saveMembers() {
+  if (!db || !memberIndex.ready) return;
+  const started = Date.now();
+  try {
+    const ids = [], datas = [], hashes = [];
+    for (const [id, m] of memberIndex.byId) {
+      const json = JSON.stringify(m);
+      const h = md5(json);
+      if (memberHashes.get(id) === h) continue;
+      ids.push(String(id)); datas.push(json); hashes.push(h);
+    }
+    for (let i = 0; i < ids.length; i += 1000) {
+      await db.query(
+        `INSERT INTO bridge_members (id, data, hash)
+         SELECT * FROM unnest($1::text[], $2::jsonb[], $3::text[])
+         ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, hash = EXCLUDED.hash`,
+        [ids.slice(i, i + 1000), datas.slice(i, i + 1000), hashes.slice(i, i + 1000)]
+      );
+      for (let j = i; j < Math.min(i + 1000, ids.length); j++) memberHashes.set(ids[j], hashes[j]);
+    }
+    const gone = [...memberHashes.keys()].filter((id) => !memberIndex.byId.has(id));
+    if (gone.length) {
+      await db.query(`DELETE FROM bridge_members WHERE id = ANY($1::text[])`, [gone]);
+      gone.forEach((id) => memberHashes.delete(id));
+    }
+    await saveState("member_index", { builtAt: memberIndex.builtAt, cursor: memberIndex.cursor, count: memberIndex.byId.size });
+    console.log(`Saved state: ${ids.length} members changed, ${gone.length} removed (${Math.round((Date.now() - started) / 1000)}s)`);
+  } catch (e) { console.error("Saved state: member save failed:", String(e.message || e).slice(0, 200)); }
+}
+
+async function saveBillingState() {
+  await saveState("billing", {
+    lastSent: [...billingState.lastSent], lastSentMembership: [...billingState.lastSentMembership],
+    prevAutoRenew: [...billingState.prevAutoRenew], offDate: [...billingState.offDate], primed: billingState.primed,
+  });
+}
+async function saveDiscordNames() {
+  await saveState("discord_names", { byId: [...discordNames.byId], checkedAt: [...discordNames.checkedAt] });
+}
+
+// Runs once at start, before the first hourly refresh
+const stateReady = (async () => {
+  if (!db) { console.log("Saved state: off (no DATABASE_URL)"); return; }
+  const started = Date.now();
+  try {
+    await dbInit();
+    const meta = await loadState("member_index");
+    if (meta) {
+      const r = await db.query(`SELECT id, data, hash FROM bridge_members`);
+      const byId = new Map();
+      for (const row of r.rows) { byId.set(row.id, row.data); memberHashes.set(row.id, row.hash); }
+      if (byId.size > 1000) {
+        memberIndex.byId = byId;
+        memberIndex.cursor = meta.value.cursor || null;
+        memberIndex.builtAt = Number(meta.value.builtAt) || 0;
+        memberIndex.ready = true;
+      }
+    }
+    const b = await loadState("billing");
+    if (b) {
+      const v = b.value;
+      billingState.lastSent = new Map(v.lastSent || []);
+      billingState.lastSentMembership = new Map(v.lastSentMembership || []);
+      billingState.prevAutoRenew = new Map(v.prevAutoRenew || []);
+      billingState.offDate = new Map(v.offDate || []);
+      billingState.primed = !!v.primed;
+    }
+    const d = await loadState("discord_names");
+    if (d) {
+      discordNames.byId = new Map(d.value.byId || []);
+      discordNames.checkedAt = new Map(d.value.checkedAt || []);
+    }
+    console.log(`Saved state: loaded ${memberIndex.byId.size} members (from ${memberIndex.builtAt ? new Date(memberIndex.builtAt).toISOString() : "never"}), ` +
+      `${billingState.lastSent.size} billing records, ${discordNames.byId.size} Discord names in ${Math.round((Date.now() - started) / 1000)}s`);
+  } catch (e) {
+    console.error("Saved state: load failed, starting fresh:", String(e.message || e).slice(0, 300));
+  }
+})();
+
 // Full refresh at startup and every hour (so billing changes like auto-renew are caught),
 // then push billing facts to HubSpot contacts
 async function refreshAndSyncBilling() {
+  await stateReady;
   await refreshMemberIndex({ full: true });
+  await saveMembers();
   await refreshLaunchPassIndex();
   // Runs in the background (Discord lookups are slow) so billing isn't held up;
   // usernames found this hour are written on the next hourly sync
   if (memberIndex.ready && !discordNames.running) {
     discordNames.running = true;
-    refreshDiscordNames().finally(() => { discordNames.running = false; });
+    refreshDiscordNames().then(saveDiscordNames).finally(() => { discordNames.running = false; });
   }
   if (memberIndex.ready) await syncBillingToHubSpot().catch((e) => console.error("Billing sync failed:", e));
+  if (memberIndex.ready) await saveBillingState();
   if (MERGE.enabled) await sweepDuplicateTickets().catch((e) => console.error("Duplicate ticket sweep failed:", e));
   if (memberIndex.ready) await refreshOpenTicketSummaries().catch((e) => console.error("Ticket summaries failed:", e));
   if (memberIndex.ready) await syncActiveMembersToSlickText().catch((e) => console.error("SlickText sync failed:", e));
@@ -3296,6 +3411,9 @@ async function runRoleFix({ forceMode } = {}) {
     roleFix.errors = errors;
     roleFix.listMode = listMode;
     console.log(`Role fix (${mode}, ${listMode}): ${ids.length} linked members, looked up ${looked_up}, not yet checked ${not_yet_checked || 0}; ${adds.length} to add, ${removes.length} to remove, ${skipped.length} skipped`);
+    const byRole = {};
+    for (const a of adds) byRole[a.role] = (byRole[a.role] || 0) + 1;
+    if (adds.length) console.log(`Role fix by role: ${JSON.stringify(byRole)}`);
   } catch (e) {
     roleFix.errors = [...errors, String(e.message || e).slice(0, 300)];
     console.error("Role fix failed:", e);
