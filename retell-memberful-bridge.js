@@ -848,13 +848,13 @@ async function refreshLaunchPassDiscord() {
 // Env: WHOP_API_KEY (Whop dashboard -> Developer -> API keys). Off without it.
 // Plans show as "... [Whop]".
 // ---------------------------------------------------------------------------
-const whopIndex = { byEmail: new Map(), ready: false, builtAt: 0, building: false, error: null, count: 0 };
-async function whopGet(path) {
-  const r = await fetch(`https://api.whop.com/api/v2${path}`, { headers: { Authorization: `Bearer ${process.env.WHOP_API_KEY}`, Accept: "application/json" } });
+const whopIndex = { byEmail: new Map(), ready: false, builtAt: 0, building: false, error: null, count: 0, api: null };
+async function whopFetch(url) {
+  const r = await fetch(url, { headers: { Authorization: `Bearer ${process.env.WHOP_API_KEY}`, Accept: "application/json" } });
   const text = await r.text();
   let body = null;
   try { body = JSON.parse(text); } catch {}
-  if (!r.ok) throw new Error(`Whop ${r.status}: ${(body?.error?.message || body?.message || text).toString().slice(0, 200)}`);
+  if (!r.ok) { const e = new Error(`Whop ${r.status}: ${String(body?.error?.message || body?.message || text).slice(0, 200)}`); e.status = r.status; throw e; }
   return body;
 }
 function whopTime(v) {
@@ -863,71 +863,123 @@ function whopTime(v) {
   const t = Date.parse(v);
   return Number.isFinite(t) ? Math.floor(t / 1000) : null;
 }
+function whopMoneyCents(m) {
+  if (m == null) return null;
+  if (typeof m === "number") return Math.round(m * 100);
+  if (typeof m === "object" && m.amount != null) {
+    const d = Number(m.decimals ?? 2);
+    return Math.round(Number(m.amount) / 10 ** d * 100);
+  }
+  return null;
+}
+// Current API (v1, what new account keys use): members give the email, memberships give
+// status and the linked Discord account (external_accounts). Joined on user id.
+async function loadWhopV1() {
+  const acct = process.env.WHOP_ACCOUNT_ID || "biz_3FYkIYGlbalZBn";
+  const base = "https://api.whop.com/api/v1";
+  const users = new Map(); // user_id -> { email, name }
+  let after = null;
+  for (let page = 0; page < 500; page++) {
+    const body = await whopFetch(`${base}/members?account_id=${acct}&first=100${after ? `&after=${encodeURIComponent(after)}` : ""}`);
+    for (const mb of body?.data || []) {
+      const uid = mb.user?.id;
+      if (uid) users.set(uid, { email: String(mb.email || "").trim().toLowerCase(), name: mb.name || mb.user?.name || mb.display_name || mb.user?.username || "" });
+    }
+    if (!body?.page_info?.has_next_page) break;
+    after = body.page_info.end_cursor;
+  }
+  const out = [];
+  after = null;
+  for (let page = 0; page < 500; page++) {
+    const body = await whopFetch(`${base}/memberships?account_id=${acct}&first=100${after ? `&after=${encodeURIComponent(after)}` : ""}`);
+    for (const ms of body?.data || []) {
+      const u = users.get(ms.user_id) || {};
+      const discord = (ms.external_accounts || []).find((a) => a.platform === "discord");
+      const status = String(ms.status || "").toLowerCase();
+      out.push({
+        id: ms.id, userId: ms.user_id, email: u.email, name: u.name, status,
+        active: ["active", "trialing", "past_due"].includes(status),
+        discordId: discord?.external_id ? String(discord.external_id) : null, discordUsername: discord?.username || null,
+        product: ms.product?.title || null, priceCents: whopMoneyCents(ms.renewal_price),
+        cancelAtPeriodEnd: !!ms.cancel_at_period_end, canceledAt: whopTime(ms.canceled_at),
+        createdAt: whopTime(ms.created_at), periodEnd: whopTime(ms.current_period_end || ms.expires_at),
+      });
+    }
+    if (!body?.page_info?.has_next_page) break;
+    after = body.page_info.end_cursor;
+  }
+  return { list: out, users: users.size };
+}
+// Older API (v2): memberships carry email and discord directly
+async function loadWhopV2() {
+  const out = [];
+  for (let page = 1; page <= 400; page++) {
+    const body = await whopFetch(`https://api.whop.com/api/v2/memberships?page=${page}&per=50&expand[]=product`);
+    const list = body?.data || [];
+    for (const ms of list) {
+      const status = String(ms.status || "").toLowerCase();
+      out.push({
+        id: ms.id, userId: typeof ms.user === "object" ? ms.user?.id : ms.user, email: String(ms.email || "").trim().toLowerCase(), name: "",
+        status, active: typeof ms.valid === "boolean" ? ms.valid : ["active", "trialing", "past_due"].includes(status),
+        discordId: ms.discord?.id ? String(ms.discord.id) : null, discordUsername: ms.discord?.username || null,
+        product: typeof ms.product === "object" ? ms.product?.title || ms.product?.name : null, priceCents: null,
+        cancelAtPeriodEnd: !!ms.cancel_at_period_end, canceledAt: whopTime(ms.canceled_at),
+        createdAt: whopTime(ms.created_at), periodEnd: whopTime(ms.renewal_period_end || ms.expires_at),
+      });
+    }
+    const p = body?.pagination;
+    if (!list.length || (p && p.current_page >= p.total_page) || (!p && list.length < 50)) break;
+  }
+  return { list: out, users: null };
+}
 async function refreshWhopIndex() {
   if (!process.env.WHOP_API_KEY) { whopIndex.error = "WHOP_API_KEY not set"; return; }
   if (whopIndex.building) return;
   whopIndex.building = true;
   const started = Date.now();
   try {
+    let res;
+    try { res = await loadWhopV1(); whopIndex.api = "v1"; }
+    catch (e) {
+      if (![401, 403, 404].includes(e.status)) throw e;
+      console.log(`Whop v1 API refused (${e.message}); trying v2`);
+      res = await loadWhopV2(); whopIndex.api = "v2";
+    }
     const byEmail = new Map();
-    const productNames = new Map();
-    let seen = 0, loggedShape = false;
-    for (let page = 1; page <= 400; page++) {
-      const body = await whopGet(`/memberships?page=${page}&per=50&expand[]=product&expand[]=plan`);
-      const list = body?.data || [];
-      if (!loggedShape && list[0]) { console.log(`Whop membership fields: ${Object.keys(list[0]).join(", ")}`); loggedShape = true; }
-      for (const ms of list) {
-        seen++;
-        const email = String(ms.email || ms.user?.email || "").trim().toLowerCase();
-        if (!email) continue;
-        const status = String(ms.status || "").toLowerCase();
-        const active = typeof ms.valid === "boolean" ? ms.valid : ["active", "trialing", "past_due", "completed"].includes(status);
-        const discordId = ms.discord?.id ? String(ms.discord.id) : null;
-        if (discordId && ms.discord?.username && !discordNames.byId.has(discordId)) discordNames.byId.set(discordId, ms.discord.username);
-        const productName = (typeof ms.product === "object" ? ms.product?.title || ms.product?.name : productNames.get(ms.product)) || "Whop membership";
-        const m = byEmail.get(email) || {
-          id: `whop:${(typeof ms.user === "object" ? ms.user?.id : ms.user) || email}`,
-          source: "Whop",
-          fullName: (typeof ms.user === "object" ? ms.user?.name || ms.user?.username : "") || "",
-          email,
-          phoneNumber: null,
-          discordUserId: null,
-          orders: [],
-          subscriptions: [],
-        };
-        if (discordId && (active || !m.discordUserId)) m.discordUserId = discordId;
-        const periodEnd = whopTime(ms.renewal_period_end || ms.expires_at);
-        m.subscriptions.push({
-          source: "Whop",
-          whopMembershipId: ms.id,
-          canceledAt: ms.cancel_at_period_end ? whopTime(ms.canceled_at) : null,
-          active,
-          autorenew: active && !ms.cancel_at_period_end && status !== "canceled",
-          pastDue: status === "past_due",
-          createdAt: whopTime(ms.created_at),
-          activatedAt: whopTime(ms.created_at),
-          expiresAt: periodEnd,
-          trialStartAt: null,
-          trialEndAt: status === "trialing" ? periodEnd : null,
-          plan: {
-            name: `${productName} [Whop]`,
-            priceCents: typeof ms.plan === "object" && ms.plan?.renewal_price != null ? Math.round(Number(ms.plan.renewal_price) * 100) : null,
-            intervalUnit: null,
-            intervalCount: 1,
-          },
-        });
-        byEmail.set(email, m);
-      }
-      const p = body?.pagination;
-      if (!list.length || (p && p.current_page >= p.total_page) || (!p && list.length < 50)) break;
+    let noEmail = 0;
+    for (const x of res.list) {
+      if (!x.email) { noEmail++; continue; }
+      if (x.discordId && x.discordUsername && !discordNames.byId.has(x.discordId)) discordNames.byId.set(x.discordId, x.discordUsername);
+      const m = byEmail.get(x.email) || {
+        id: `whop:${x.userId || x.email}`, source: "Whop", fullName: x.name || "", email: x.email,
+        phoneNumber: null, discordUserId: null, orders: [], subscriptions: [],
+      };
+      if (x.discordId && (x.active || !m.discordUserId)) m.discordUserId = x.discordId;
+      m.subscriptions.push({
+        source: "Whop",
+        whopMembershipId: x.id,
+        canceledAt: x.cancelAtPeriodEnd ? x.canceledAt : null,
+        active: x.active,
+        autorenew: x.active && !x.cancelAtPeriodEnd,
+        pastDue: x.status === "past_due",
+        createdAt: x.createdAt,
+        activatedAt: x.createdAt,
+        expiresAt: x.periodEnd,
+        trialStartAt: null,
+        trialEndAt: x.status === "trialing" ? x.periodEnd : null,
+        plan: { name: `${x.product || "Whop membership"} [Whop]`, priceCents: x.priceCents, intervalUnit: null, intervalCount: 1 },
+      });
+      byEmail.set(x.email, m);
     }
     whopIndex.byEmail = byEmail;
     whopIndex.ready = true;
     whopIndex.builtAt = Date.now();
     whopIndex.error = null;
     whopIndex.count = byEmail.size;
-    const withDiscord = [...byEmail.values()].filter((m) => m.discordUserId).length;
-    console.log(`Whop index: ${byEmail.size} members (${withDiscord} with Discord linked) from ${seen} memberships, ${Math.round((Date.now() - started) / 1000)}s`);
+    const vals = [...byEmail.values()];
+    const activeN = vals.filter((m) => m.subscriptions.some((s) => s.active)).length;
+    const withDiscord = vals.filter((m) => m.discordUserId).length;
+    console.log(`Whop index (${whopIndex.api}): ${byEmail.size} members, ${activeN} active, ${withDiscord} with Discord linked, from ${res.list.length} memberships${noEmail ? ` (${noEmail} without an email skipped)` : ""}, ${Math.round((Date.now() - started) / 1000)}s`);
   } catch (e) {
     whopIndex.error = String(e.message || e).slice(0, 300);
     console.error("Whop index refresh failed:", whopIndex.error);
@@ -935,6 +987,13 @@ async function refreshWhopIndex() {
     whopIndex.building = false;
   }
 }
+
+// Manual: POST /admin/whop-sync (header x-admin-token) -> reload Whop members now
+app.post("/admin/whop-sync", async (req, res) => {
+  if (!adminOk(req)) return res.status(401).json({ error: "unauthorized" });
+  await refreshWhopIndex();
+  res.json({ api: whopIndex.api, members: whopIndex.count, error: whopIndex.error });
+});
 
 // A LaunchPass and/or Whop member for this email (merged if they're on both)
 function externalMember(email) {
@@ -1137,6 +1196,10 @@ async function refreshAndSyncBilling() {
 }
 setTimeout(refreshAndSyncBilling, 30 * 1000);
 setInterval(refreshAndSyncBilling, 60 * 60 * 1000);
+// Load LaunchPass (+ its Discord log) and Whop members soon after a restart, not an hour later
+stateReady.then(() => new Promise((r) => setTimeout(r, 30 * 1000)))
+  .then(() => Promise.all([refreshLaunchPassIndex(), refreshWhopIndex()]))
+  .catch((e) => console.error("Startup LaunchPass/Whop load failed:", e));
 
 
 // ---------------------------------------------------------------------------
