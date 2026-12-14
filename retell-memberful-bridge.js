@@ -3339,6 +3339,11 @@ async function runRoleFix({ forceMode } = {}) {
             if (expected.length) {
               g.planRoleNames.add(expected.join("|"));
               (g.planNames ||= new Map()).set(expected.join("|"), s.plan?.name || "");
+              // For converted trials: was a real payment made after the trial ended?
+              if (s.trialEndAt && s.trialEndAt < now) {
+                const paidAfter = (m.orders || []).some((o) => o.status === "completed" && (o.totalCents || 0) > 0 && Number(o.createdAt) >= s.trialEndAt - 86400);
+                (g.convInfo ||= new Map()).set(expected.join("|"), { paidAfter, pastDue: !!s.pastDue, autorenew: !!s.autorenew });
+              }
             }
           }
         } else if (s.expiresAt && now - s.expiresAt < 14 * 86400) g.recentEnd = true;
@@ -3377,7 +3382,7 @@ async function runRoleFix({ forceMode } = {}) {
         if (!ids2.length) { skipped.push({ discordId: id, email: who, reason: `no Discord role named ${names.join(" or ")}` }); continue; }
         ids2.forEach((r) => wantedPlanIds.add(r));
         if (!ids2.some((r) => haveSet.has(r))) adds.push({ discordId: id, email: who, roleId: ids2[0], role: byId.get(ids2[0]), kind: "plan",
-          plan: g.planNames?.get(group) || "", has: have.map((r) => byId.get(r)).filter(Boolean) });
+          plan: g.planNames?.get(group) || "", has: have.map((r) => byId.get(r)).filter(Boolean), conv: g.convInfo?.get(group) || null });
       }
 
       // 2. Unlocked roles
@@ -3457,11 +3462,15 @@ async function runRoleFix({ forceMode } = {}) {
       const d = (detail[a.role] ||= { plans: {}, hasRoles: {}, noRoles: 0 });
       d.plans[a.plan] = (d.plans[a.plan] || 0) + 1;
       if (!a.has?.length) d.noRoles++;
+      if (a.conv) {
+        d.converted = d.converted || { total: 0, paidAfterTrial: 0, pastDue: 0, autorenewOff: 0 };
+        d.converted.total++; if (a.conv.paidAfter) d.converted.paidAfterTrial++; if (a.conv.pastDue) d.converted.pastDue++; if (!a.conv.autorenew) d.converted.autorenewOff++;
+      }
       for (const r of a.has || []) d.hasRoles[r] = (d.hasRoles[r] || 0) + 1;
     }
     const top = (o, n) => Object.fromEntries(Object.entries(o).sort((x, y) => y[1] - x[1]).slice(0, n));
     for (const [role, d] of Object.entries(detail)) {
-      console.log(`Role fix detail [${role}]: plans ${JSON.stringify(top(d.plans, 6))}; no roles at all ${d.noRoles}; roles they do have ${JSON.stringify(top(d.hasRoles, 8))}`);
+      console.log(`Role fix detail [${role}]: plans ${JSON.stringify(top(d.plans, 6))}; no roles at all ${d.noRoles}; roles they do have ${JSON.stringify(top(d.hasRoles, 8))}${d.converted ? `; trial ended: ${JSON.stringify(d.converted)}` : ""}`);
     }
   } catch (e) {
     roleFix.errors = [...errors, String(e.message || e).slice(0, 300)];
