@@ -329,7 +329,7 @@ app.post("/lookup-member", verifyRetell, async (req, res) => {
   try {
     const { data, errors } = await memberful(LOOKUP, { email });
     if (errors) console.error(errors);
-    const lp = lpIndex.byEmail.get(email);
+    const lp = externalMember(email);
     const m = data?.memberByEmail ? withLaunchPass({ ...data.memberByEmail, email }) : lp || null;
     if (!m) {
       return res.json({
@@ -352,11 +352,11 @@ app.post("/lookup-member", verifyRetell, async (req, res) => {
         // Last few ended plans, so Riya can explain an expired trial or lapsed plan
         past_plans: subs.filter((s) => !s.active).slice(0, 3).map(subDetails),
         // Where they pay: Memberful, LaunchPass, or both (LaunchPass plans also say "[LaunchPass]")
-        pays_through: m.source === "LaunchPass" ? "LaunchPass" : hasLaunchPass(m) ? "Memberful and LaunchPass" : "Memberful",
+        pays_through: paysThrough(m),
         // Discord: linked? in the server? which roles?
-        discord: m.source === "LaunchPass"
-          ? { checked: false, summary: "Joined Discord through LaunchPass; the lookup can't see their Discord account" }
-          : await discordStatus(m.discordUserId, active.filter((x) => x.source !== "LaunchPass")),
+        discord: !m.discordUserId && (m.source === "LaunchPass" || m.source === "Whop")
+          ? { checked: true, linked: false, summary: `Joined through ${m.source}, but no Discord account found in ${m.source}'s records yet` }
+          : await discordStatus(m.discordUserId, active.filter((x) => !isExternalSub(x))),
       },
     });
   } catch (e) {
@@ -736,6 +736,7 @@ async function lpToSub(s) {
 }
 
 async function refreshLaunchPassIndex() {
+  await refreshLaunchPassDiscord();
   if (!process.env.STRIPE_READ_KEY) { lpIndex.error = "STRIPE_READ_KEY not set"; return; }
   if (lpIndex.building) return;
   lpIndex.building = true;
@@ -762,7 +763,7 @@ async function refreshLaunchPassIndex() {
           fullName: c.name || "",
           email,
           phoneNumber: c.phone || null,
-          discordUserId: null,
+          discordUserId: lpDiscord.byEmail.get(email)?.discordId || null,
           stripeCustomerId: c.id,
           affiliate: c.metadata?.Affiliate || null,
           orders: [],
@@ -791,12 +792,186 @@ async function refreshLaunchPassIndex() {
   }
 }
 
-// A Memberful member with any LaunchPass subscriptions (same email) folded in
+// ---------------------------------------------------------------------------
+// LaunchPass: which Discord account each LaunchPass member uses
+// LaunchPass's Stripe data has no Discord info, but its bot logs every activation
+// and cancellation in the private #launchpass channel, e.g.
+//   **<@123...>** (name@mail.com) agreed to the #terms-and-conditions activating ...
+//   name@mail.com (123...) subscription has been **cancelled** and they've been **kicked**
+// Hourly the bridge reads that channel (with DISCORD_BOT_TOKEN = HD Mod, which has
+// View Channel + Read Message History there) and maps email -> Discord ID.
+// Env: LAUNCHPASS_LOG_CHANNEL_ID (default: the HDN #launchpass channel).
+// ---------------------------------------------------------------------------
+const lpDiscord = { byEmail: new Map(), messages: 0, lastRun: null, error: null };
+async function refreshLaunchPassDiscord() {
+  if (!process.env.DISCORD_BOT_TOKEN) return;
+  const channel = process.env.LAUNCHPASS_LOG_CHANNEL_ID || "1570166394992074813";
+  try {
+    const all = [];
+    let before = null;
+    for (let page = 0; page < 100; page++) {
+      const { status, body } = await discordApi(`/channels/${channel}/messages?limit=100${before ? `&before=${before}` : ""}`);
+      if (status !== 200 || !Array.isArray(body)) throw new Error(`Discord ${status} reading #launchpass${status === 403 || status === 404 ? " (the bot needs View Channel + Read Message History there)" : ""}`);
+      all.push(...body);
+      if (body.length < 100) break;
+      before = body[body.length - 1].id;
+    }
+    const byEmail = new Map();
+    let withText = 0;
+    // Oldest first, so the latest Discord account for an email wins
+    for (const msg of all.reverse()) {
+      if (msg.author?.id !== "487051324052078623" && msg.author?.username !== "LaunchPass") continue;
+      const text = String(msg.content || "");
+      if (text) withText++;
+      const email = (text.match(/[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/) || [])[0];
+      const id = (text.match(/<@!?(\d{15,21})>/) || text.match(/\((\d{15,21})\)/) || [])[1];
+      if (!email || !id) continue;
+      const cancelled = /cancel|kicked|expired|ended/i.test(text) && !/agreed|activat/i.test(text);
+      byEmail.set(email.toLowerCase(), { discordId: id, active: !cancelled, at: msg.timestamp });
+    }
+    if (all.length && !withText) throw new Error("#launchpass messages came back empty: the bot needs the Message Content intent");
+    lpDiscord.byEmail = byEmail;
+    lpDiscord.messages = all.length;
+    lpDiscord.lastRun = new Date().toISOString();
+    lpDiscord.error = null;
+    console.log(`LaunchPass Discord log: ${byEmail.size} members with a Discord account (from ${all.length} #launchpass messages)`);
+  } catch (e) {
+    lpDiscord.error = String(e.message || e).slice(0, 300);
+    console.error("LaunchPass Discord log read failed:", lpDiscord.error);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Whop members (read-only). Whop's API gives each membership's email and the
+// Discord account the member linked, so Whop members get the same HubSpot fields,
+// Discord username, lookups and role-fix protection as Memberful/LaunchPass ones.
+// Env: WHOP_API_KEY (Whop dashboard -> Developer -> API keys). Off without it.
+// Plans show as "... [Whop]".
+// ---------------------------------------------------------------------------
+const whopIndex = { byEmail: new Map(), ready: false, builtAt: 0, building: false, error: null, count: 0 };
+async function whopGet(path) {
+  const r = await fetch(`https://api.whop.com/api/v2${path}`, { headers: { Authorization: `Bearer ${process.env.WHOP_API_KEY}`, Accept: "application/json" } });
+  const text = await r.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch {}
+  if (!r.ok) throw new Error(`Whop ${r.status}: ${(body?.error?.message || body?.message || text).toString().slice(0, 200)}`);
+  return body;
+}
+function whopTime(v) {
+  if (v == null || v === "") return null;
+  if (typeof v === "number") return v > 1e12 ? Math.floor(v / 1000) : v;
+  const t = Date.parse(v);
+  return Number.isFinite(t) ? Math.floor(t / 1000) : null;
+}
+async function refreshWhopIndex() {
+  if (!process.env.WHOP_API_KEY) { whopIndex.error = "WHOP_API_KEY not set"; return; }
+  if (whopIndex.building) return;
+  whopIndex.building = true;
+  const started = Date.now();
+  try {
+    const byEmail = new Map();
+    const productNames = new Map();
+    let seen = 0, loggedShape = false;
+    for (let page = 1; page <= 400; page++) {
+      const body = await whopGet(`/memberships?page=${page}&per=50&expand[]=product&expand[]=plan`);
+      const list = body?.data || [];
+      if (!loggedShape && list[0]) { console.log(`Whop membership fields: ${Object.keys(list[0]).join(", ")}`); loggedShape = true; }
+      for (const ms of list) {
+        seen++;
+        const email = String(ms.email || ms.user?.email || "").trim().toLowerCase();
+        if (!email) continue;
+        const status = String(ms.status || "").toLowerCase();
+        const active = typeof ms.valid === "boolean" ? ms.valid : ["active", "trialing", "past_due", "completed"].includes(status);
+        const discordId = ms.discord?.id ? String(ms.discord.id) : null;
+        if (discordId && ms.discord?.username && !discordNames.byId.has(discordId)) discordNames.byId.set(discordId, ms.discord.username);
+        const productName = (typeof ms.product === "object" ? ms.product?.title || ms.product?.name : productNames.get(ms.product)) || "Whop membership";
+        const m = byEmail.get(email) || {
+          id: `whop:${(typeof ms.user === "object" ? ms.user?.id : ms.user) || email}`,
+          source: "Whop",
+          fullName: (typeof ms.user === "object" ? ms.user?.name || ms.user?.username : "") || "",
+          email,
+          phoneNumber: null,
+          discordUserId: null,
+          orders: [],
+          subscriptions: [],
+        };
+        if (discordId && (active || !m.discordUserId)) m.discordUserId = discordId;
+        const periodEnd = whopTime(ms.renewal_period_end || ms.expires_at);
+        m.subscriptions.push({
+          source: "Whop",
+          whopMembershipId: ms.id,
+          canceledAt: ms.cancel_at_period_end ? whopTime(ms.canceled_at) : null,
+          active,
+          autorenew: active && !ms.cancel_at_period_end && status !== "canceled",
+          pastDue: status === "past_due",
+          createdAt: whopTime(ms.created_at),
+          activatedAt: whopTime(ms.created_at),
+          expiresAt: periodEnd,
+          trialStartAt: null,
+          trialEndAt: status === "trialing" ? periodEnd : null,
+          plan: {
+            name: `${productName} [Whop]`,
+            priceCents: typeof ms.plan === "object" && ms.plan?.renewal_price != null ? Math.round(Number(ms.plan.renewal_price) * 100) : null,
+            intervalUnit: null,
+            intervalCount: 1,
+          },
+        });
+        byEmail.set(email, m);
+      }
+      const p = body?.pagination;
+      if (!list.length || (p && p.current_page >= p.total_page) || (!p && list.length < 50)) break;
+    }
+    whopIndex.byEmail = byEmail;
+    whopIndex.ready = true;
+    whopIndex.builtAt = Date.now();
+    whopIndex.error = null;
+    whopIndex.count = byEmail.size;
+    const withDiscord = [...byEmail.values()].filter((m) => m.discordUserId).length;
+    console.log(`Whop index: ${byEmail.size} members (${withDiscord} with Discord linked) from ${seen} memberships, ${Math.round((Date.now() - started) / 1000)}s`);
+  } catch (e) {
+    whopIndex.error = String(e.message || e).slice(0, 300);
+    console.error("Whop index refresh failed:", whopIndex.error);
+  } finally {
+    whopIndex.building = false;
+  }
+}
+
+// A LaunchPass and/or Whop member for this email (merged if they're on both)
+function externalMember(email) {
+  const e = (email || "").trim().toLowerCase();
+  const lp = lpIndex.byEmail.get(e);
+  const w = whopIndex.byEmail.get(e);
+  if (lp && w) return { ...lp, discordUserId: lp.discordUserId || w.discordUserId, orders: [...lp.orders, ...w.orders], subscriptions: [...lp.subscriptions, ...w.subscriptions] };
+  return lp || w || null;
+}
+const isExternalSub = (s) => s?.source === "LaunchPass" || s?.source === "Whop";
+function hasWhop(m) { return (m?.subscriptions || []).some((s) => s.source === "Whop"); }
+function paysThrough(m) {
+  const src = new Set((m?.subscriptions || []).map((s) => (isExternalSub(s) ? s.source : "Memberful")));
+  if (!String(m?.id || "").match(/^(lp|whop):/)) src.add("Memberful");
+  return [...src].join(" and ") || "unknown";
+}
+// Discord IDs with an active LaunchPass or Whop membership (they get the same roles,
+// so the role auto fix must never take access away from them)
+function externalActiveDiscordIds() {
+  const ids = new Set();
+  for (const idx of [lpIndex, whopIndex]) for (const m of idx.byEmail.values()) {
+    if (m.discordUserId && (m.subscriptions || []).some((s) => s.active)) ids.add(String(m.discordUserId));
+  }
+  for (const v of lpDiscord.byEmail.values()) if (v.active) {
+    const lp = [...lpIndex.byEmail.values()].find((m) => String(m.discordUserId) === v.discordId);
+    if (!lp || (lp.subscriptions || []).some((s) => s.active)) ids.add(v.discordId);
+  }
+  return ids;
+}
+
+// A Memberful member with any LaunchPass or Whop subscriptions (same email) folded in
 function withLaunchPass(m) {
-  const lp = lpIndex.byEmail.get((m?.email || "").trim().toLowerCase());
+  const lp = externalMember(m?.email);
   if (!lp) return m;
   return {
     ...m,
+    discordUserId: m.discordUserId || lp.discordUserId || null,
     stripeCustomerId: lp.stripeCustomerId,
     affiliate: lp.affiliate,
     orders: [...(m.orders || []), ...lp.orders],
@@ -804,7 +979,7 @@ function withLaunchPass(m) {
   };
 }
 
-// Every member to sync: Memberful members (plus their LaunchPass subs) and LaunchPass-only members
+// Every member to sync: Memberful members (plus their LaunchPass/Whop subs) and LaunchPass- or Whop-only members
 function* allBillingMembers() {
   const memberfulEmails = new Set();
   for (const m of memberIndex.byId.values()) {
@@ -812,7 +987,8 @@ function* allBillingMembers() {
     if (e) memberfulEmails.add(e);
     yield withLaunchPass(m);
   }
-  for (const [e, lp] of lpIndex.byEmail) if (!memberfulEmails.has(e)) yield lp;
+  const extEmails = new Set([...lpIndex.byEmail.keys(), ...whopIndex.byEmail.keys()]);
+  for (const e of extEmails) if (!memberfulEmails.has(e)) yield externalMember(e);
 }
 
 function hasLaunchPass(m) {
@@ -946,6 +1122,7 @@ async function refreshAndSyncBilling() {
   await refreshMemberIndex({ full: true });
   await saveMembers();
   await refreshLaunchPassIndex();
+  await refreshWhopIndex();
   // Runs in the background (Discord lookups are slow) so billing isn't held up;
   // usernames found this hour are written on the next hourly sync
   if (memberIndex.ready && !discordNames.running) {
@@ -1009,7 +1186,7 @@ function billingFacts(m) {
     // Keep the older Memberful properties current too, since existing lists and
     // marketing-status workflows still use them (the old Zaps that wrote them are off).
     // Left alone when the main plan is a LaunchPass one, so Memberful-only lists don't change.
-    ...(sub.source === "LaunchPass" ? {} : {
+    ...(isExternalSub(sub) ? {} : {
       memberful_member_status: { active: "Active", trial: "Trial Active", past_due: "Past Due", canceled_with_access: "Cancelled", ended: "Cancelled" }[status],
       memberful_plan_name: sub.plan?.name || "",
       memberful_subscription_expires: sub.expiresAt ? String(prDateMs(sub.expiresAt)) : "",
@@ -1031,8 +1208,8 @@ function membershipProps(m, f) {
     last_payment: f.hdn_last_payment_amount ? `$${Number(f.hdn_last_payment_amount).toFixed(2)} on ${day(f.hdn_last_payment_date)}` : "none on record",
     access_ends: day(f.hdn_access_ends),
     auto_renew_turned_off_on: off ? day(off) : f.hdn_auto_renew === "true" ? "n/a (still on)" : "not recorded (before Oct 2026)",
-    discord_connected: m.discordUserId ? "Yes" : m.source === "LaunchPass" ? "Managed by LaunchPass (not visible here)" : "No",
-    memberful_id: m.source === "LaunchPass" ? `none (LaunchPass only, Stripe ${m.stripeCustomerId})` : String(m.id),
+    discord_connected: m.discordUserId ? "Yes" : "No",
+    memberful_id: m.source === "LaunchPass" ? `none (LaunchPass only, Stripe ${m.stripeCustomerId})` : m.source === "Whop" ? "none (Whop only)" : String(m.id),
   };
 }
 
@@ -1208,7 +1385,7 @@ async function runNameSearch(ticketId) {
       body = `No Memberful accounts found for "${query}". Try just the last name, or a different spelling.`;
     } else {
       const shown = hits.slice(0, 25);
-      const discordLines = await Promise.all(shown.map((m) => discordStatus(m.discordUserId, (m.subscriptions || []).filter((x) => x.active && x.source !== "LaunchPass"))));
+      const discordLines = await Promise.all(shown.map((m) => discordStatus(m.discordUserId, (m.subscriptions || []).filter((x) => x.active && !isExternalSub(x)))));
       const rows = shown.map((m, i) => {
         const d = describeMember(m);
         const email = (m.email || "").toLowerCase();
@@ -1261,7 +1438,7 @@ async function findMemberForBilling(email) {
   }
   const { data } = await memberful(MEMBER_BY_EMAIL, { email: e });
   if (data?.memberByEmail) return withLaunchPass(data.memberByEmail);
-  return lpIndex.byEmail.get(e) || null;
+  return externalMember(e);
 }
 
 const STATUS_TEXT = {
@@ -1285,7 +1462,7 @@ function billingSummaryText(m) {
     `Auto-renew: ${f.hdn_auto_renew === "true" ? "ON (will be charged on the renewal date)" : "OFF (will not be charged again)"}`,
     `Last payment: ${f.hdn_last_payment_amount ? `$${Number(f.hdn_last_payment_amount).toFixed(2)} on ${day(f.hdn_last_payment_date)}` : "none on record"}`,
     `Auto-renew turned off on: ${off ? day(off) : f.hdn_auto_renew === "true" ? "n/a (still on)" : "not recorded (canceled before Oct 2026 tracking began)"}`,
-    `Discord: ${m.discordUserId ? "connected in Memberful" : m.source === "LaunchPass" ? "joined through LaunchPass (check the Discord username in LaunchPass)" : "NOT connected in Memberful"}`,
+    `Discord: ${m.discordUserId ? `connected${discordNames.byId.get(String(m.discordUserId)) ? ` as @${discordNames.byId.get(String(m.discordUserId))}` : ""} (ID ${m.discordUserId})` : `NOT connected (${paysThrough(m)})`}`,
   ];
   if (hasLaunchPass(m)) {
     const lpSubs = sortSubs(m.subscriptions.filter((s) => s.source === "LaunchPass"));
@@ -1293,7 +1470,7 @@ function billingSummaryText(m) {
       `LaunchPass: ${lpSubs.map(subLine).join(" | ")}`,
       `Pays through: ${
         m.source === "LaunchPass" ? "LaunchPass only (no Memberful account)"
-        : m.subscriptions.some((s) => s.active && s.source !== "LaunchPass") && lpSubs.some((s) => s.active)
+        : m.subscriptions.some((s) => s.active && !isExternalSub(s)) && lpSubs.some((s) => s.active)
           ? "BOTH Memberful and LaunchPass, each with an active plan. Check for double billing"
           : "LaunchPass and Memberful (has a Memberful account too, but only one of them has an active plan)"
       }`,
@@ -1301,7 +1478,13 @@ function billingSummaryText(m) {
     );
     if (m.affiliate) lines.push(`Referred by affiliate: ${m.affiliate}`);
   }
-  if (m.source !== "LaunchPass") {
+  if (hasWhop(m)) {
+    lines.push(
+      `Whop: ${sortSubs(m.subscriptions.filter((s) => s.source === "Whop")).map(subLine).join(" | ")}`,
+      `Pays through: ${paysThrough(m)}. To cancel or refund a Whop plan: do it in the Whop dashboard, not Memberful.`,
+    );
+  }
+  if (m.source !== "LaunchPass" && m.source !== "Whop") {
     lines.push(`Rule: Memberful never charges a renewal on a canceled subscription, so any payment that went through was made while auto-renew was ON.`);
   }
   lines.push(`Updated: ${day(prDateMs(Math.floor(Date.now() / 1000)))}`);
@@ -1318,7 +1501,7 @@ async function summarizeTicket(ticketId) {
   const m = await findMemberForBilling(email);
   const summary = m
     ? billingSummaryText(m)
-    : `No Memberful or LaunchPass account found for ${email}. They may have joined with a different email, or pay through Whop. Ask for the email they used to sign up.`;
+    : `No Memberful, LaunchPass or Whop account found for ${email}. They may have joined with a different email. Ask for the email they used to sign up.`;
   await hubspot("PATCH", `/crm/v3/objects/tickets/${ticketId}`, {
     properties: { hdn_member_email: email, hdn_billing_summary: summary },
   });
@@ -1471,7 +1654,7 @@ async function liveMemberForEmail(email) {
   if (errors) throw new Error(`Memberful: ${errors[0]?.message}`);
   let m = data?.memberByEmail ? { ...data.memberByEmail, email } : null;
   if (process.env.STRIPE_READ_KEY) {
-    const lp = lpIndex.byEmail.get(email);
+    const lp = externalMember(email);
     if (lp) {
       // Re-read each LaunchPass subscription from Stripe
       const subs = [];
@@ -1483,7 +1666,7 @@ async function liveMemberForEmail(email) {
     }
   }
   if (m) return withLaunchPass(m);
-  return lpIndex.byEmail.get(email) || null;
+  return externalMember(email);
 }
 
 async function hubspotUserName(sourceId) {
@@ -1665,7 +1848,7 @@ async function runBillingAction(ticketId, value, sourceId) {
     await say(`${email}<br><b>DONE:</b> ${plan.text}<br><br>Now: ${now ? subLine(now) : "couldn't read it back, check it by hand"}`);
     if (after && memberIndex.ready && after.source !== "LaunchPass") {
       const idx = memberIndex.byId.get(after.id);
-      if (idx) memberIndex.byId.set(after.id, { ...idx, subscriptions: after.subscriptions.filter((x) => x.source !== "LaunchPass") });
+      if (idx) memberIndex.byId.set(after.id, { ...idx, subscriptions: after.subscriptions.filter((x) => !isExternalSub(x)) });
     }
     await summarizeTicket(ticketId).catch(() => {});
   } catch (e) {
@@ -3331,8 +3514,8 @@ async function runRoleFix({ forceMode } = {}) {
       for (const s of m.subscriptions || []) {
         if (s.active) {
           g.active = true;
-          // Only Memberful plans get plan roles (LaunchPass has its own Discord bot)
-          if (s.source !== "LaunchPass") {
+          // Only Memberful plans get plan roles (LaunchPass and Whop have their own Discord bots)
+          if (!isExternalSub(s)) {
             const activated = s.activatedAt || s.createdAt || 0;
             if (now - activated < grace) g.settled = false;
             const expected = expectedRolesForPlan(s.plan?.name, s);
@@ -3363,12 +3546,14 @@ async function runRoleFix({ forceMode } = {}) {
       byDiscord.set(id, g);
     }
 
+    // Same roles are given by LaunchPass and Whop: never take access away from their active members
+    const externalActive = externalActiveDiscordIds();
     // Who to look at in Discord: everyone active, plus (for unlocked roles) anyone whose plan just ended
     let notInServer = 0;
     let activeNoDiscord = 0;
     for (const raw of memberIndex.byId.values()) {
       if (raw.discordUserId) continue;
-      if ((withLaunchPass(raw).subscriptions || []).some((x) => x.active && x.source !== "LaunchPass")) activeNoDiscord++;
+      if ((withLaunchPass(raw).subscriptions || []).some((x) => x.active && !isExternalSub(x))) activeNoDiscord++;
     }
     const ids = [...byDiscord.entries()].filter(([, g]) => g.active || (unlockMap && g.recentEnd)).map(([id]) => id);
     const sigs = new Map(ids.map((id) => { const g = byDiscord.get(id); return [id, `${g.active ? 1 : 0}:${[...g.planRoleNames].sort().join(",")}`]; }));
@@ -3409,7 +3594,7 @@ async function runRoleFix({ forceMode } = {}) {
           }
           for (const u of wantUnlocked) if (!haveSet.has(u)) adds.push({ discordId: id, email: who, roleId: u, role: byId.get(u), kind: "unlocked" });
         }
-        if (!g.active) {
+        if (!g.active && !externalActive.has(id)) {
           for (const u of unlockedIds) if (haveSet.has(u)) removes.push({ discordId: id, email: who, roleId: u, role: byId.get(u), kind: "unlocked" });
         }
       }
