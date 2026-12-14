@@ -3336,6 +3336,18 @@ async function runRoleFix({ forceMode } = {}) {
             const activated = s.activatedAt || s.createdAt || 0;
             if (now - activated < grace) g.settled = false;
             const expected = expectedRolesForPlan(s.plan?.name, s);
+            // Only give paid roles to members who actually paid (rules agreed Dec 14, 2026):
+            //  - past due (card failing): wait until the payment goes through
+            //  - trial plan past its trial (or with no trial end date): needs a real payment after the trial / signup
+            const onTrialNow = !!(s.trialEndAt && s.trialEndAt > now);
+            const isTrialPlan = /trial/i.test(s.plan?.name || "");
+            const paidSince = (t) => (m.orders || []).some((o) => o.status === "completed" && (o.totalCents || 0) > 0 && Number(o.createdAt) >= t);
+            let holdReason = null;
+            if (expected.length && !onTrialNow) {
+              if (s.pastDue) holdReason = "payment failed (past due)";
+              else if (isTrialPlan && !paidSince(s.trialEndAt ? s.trialEndAt - 86400 : (s.activatedAt || s.createdAt || 0))) holdReason = "trial ended but no payment found";
+            }
+            if (holdReason) { (g.holds ||= []).push(`${s.plan?.name}: ${holdReason}`); continue; }
             if (expected.length) {
               g.planRoleNames.add(expected.join("|"));
               (g.planNames ||= new Map()).set(expected.join("|"), s.plan?.name || "");
@@ -3451,6 +3463,9 @@ async function runRoleFix({ forceMode } = {}) {
     roleFix.errors = errors;
     roleFix.listMode = listMode;
     console.log(`Role fix (${mode}, ${listMode}): ${ids.length} linked members, looked up ${looked_up}, not yet checked ${not_yet_checked || 0}; ${adds.length} to add, ${removes.length} to remove, ${skipped.length} skipped`);
+    const holdCounts = {};
+    for (const g of byDiscord.values()) for (const h of g.holds || []) { const k = h.split(": ").slice(1).join(": "); holdCounts[k] = (holdCounts[k] || 0) + 1; }
+    if (Object.keys(holdCounts).length) console.log(`Role fix on hold (not given a paid role until they pay): ${JSON.stringify(holdCounts)}`);
     console.log(`Role fix access gaps: ${activeNoDiscord} active Memberful members have no Discord linked; ${listMode === "server_list" ? notInServer : "?"} linked but not in the server`);
     roleFix.activeNoDiscord = activeNoDiscord; roleFix.notInServer = notInServer;
     const byRole = {};
