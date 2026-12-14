@@ -194,6 +194,8 @@ async function refreshDiscordNamesFromServerList() {
   }
   const now = Date.now();
   for (const [id, name] of seen) { discordNames.byId.set(id, name); discordNames.checkedAt.set(id, now); }
+  // Who is in the server right now (for the HubSpot "HDN Discord in server" field)
+  if (seen.size > 1000) { discordNames.inServer = new Set(seen.keys()); discordNames.inServerAt = now; }
   return { ok: true, count };
 }
 
@@ -1241,6 +1243,10 @@ function billingFacts(m) {
     hdn_access_ends: (onTrial ? sub.trialEndAt : sub.expiresAt) ? String(prDateMs(onTrial ? sub.trialEndAt : sub.expiresAt)) : "",
     hdn_member_since: firstSub ? String(prDateMs(firstSub)) : "",
     hdn_discord_user_id: m.discordUserId ? String(m.discordUserId) : "",
+    // Yes/No only when the server's member list was read in the last 3 hours; blank with no Discord linked
+    ...(!m.discordUserId ? { hdn_discord_in_server: "" }
+      : discordNames.inServer && Date.now() - (discordNames.inServerAt || 0) < 3 * 60 * 60 * 1000
+        ? { hdn_discord_in_server: discordNames.inServer.has(String(m.discordUserId)) ? "yes" : "no" } : {}),
     // Only written when we know it, so a username a member typed on a form isn't wiped
     ...(m.discordUserId && discordNames.byId.get(String(m.discordUserId))
       ? { discord_username: discordNames.byId.get(String(m.discordUserId)) } : {}),
