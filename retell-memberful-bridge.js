@@ -866,10 +866,8 @@ function whopTime(v) {
 function whopMoneyCents(m) {
   if (m == null) return null;
   if (typeof m === "number") return Math.round(m * 100);
-  if (typeof m === "object" && m.amount != null) {
-    const d = Number(m.decimals ?? 2);
-    return Math.round(Number(m.amount) / 10 ** d * 100);
-  }
+  // Whop Money objects give the amount in dollars (e.g. 125 or "125.00"); "decimals" is display precision
+  if (typeof m === "object" && m.amount != null) return Math.round(Number(m.amount) * 100);
   return null;
 }
 // Current API (v1, what new account keys use): members give the email, memberships give
