@@ -2281,6 +2281,9 @@ const stState = {
   cancelListId: Number(process.env.SLICKTEXT_CANCELLED_LIST_ID || 0) || null,
   lastCancel: null,
   last: null,
+  listLoaded: false,         // active list members loaded from SlickText since this process started
+  cancelLoaded: false,
+  activity: null,            // last outbound-message / workflow check
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -2350,6 +2353,61 @@ async function listChange(method, contactIds, listId = ST.list) {
   }
 }
 
+// Load who's already on a list, so a restart doesn't re-add everyone (each restart used to
+// wipe the in-memory onList set and send ~16k contacts through the add loop again).
+async function loadListMembers(listId, intoSet) {
+  let offset = 0, total = 0;
+  for (let page = 0; page < 400; page++) {
+    const j = await slick("GET", `/lists/${listId}/contacts?limit=250&offset=${offset}`);
+    const rows = asList(j);
+    for (const c of rows) {
+      const phone = c?.mobile_number;
+      if (!phone) continue;
+      intoSet.add(phone);
+      if (c.contact_id && !stState.contactByPhone.has(phone)) stState.contactByPhone.set(phone, { id: c.contact_id, optIn: c.opt_in_status });
+      total++;
+    }
+    if (rows.length < 250 || j?.pagingData?.hasMore === false) break;
+    offset += 250;
+    await sleep(200);
+  }
+  return total;
+}
+
+// Hourly read-only check: outbound texts in the last 24h (by source) and active workflows,
+// logged so we can see if anything is texting members. Logs counts and names only.
+async function checkSlickTextActivity() {
+  const out = { at: new Date().toISOString(), outbound24h: 0, bySource: {}, sampleCreated: null, workflows: [], errors: [] };
+  const since = Date.now() - 24 * 3600 * 1000;
+  try {
+    let offset = 0;
+    for (let page = 0; page < 8; page++) {
+      const rows = asList(await slick("GET", `/messages?limit=250&offset=${offset}`));
+      let older = 0;
+      for (const m of rows) {
+        const t = Date.parse(m?.created || "");
+        if (!Number.isFinite(t) || t < since) { older++; continue; }
+        if (String(m?.direction || "").toLowerCase().startsWith("out")) {
+          out.outbound24h++;
+          const k = `${m?.source || "unknown"}${m?._source_id ? `#${m._source_id}` : ""}`;
+          out.bySource[k] = (out.bySource[k] || 0) + 1;
+          if (!out.sampleCreated || m.created > out.sampleCreated) out.sampleCreated = m.created;
+        }
+      }
+      if (rows.length < 250 || older === rows.length) break;
+      offset += 250;
+      await sleep(200);
+    }
+  } catch (e) { out.errors.push(`messages: ${String(e.message || e).slice(0, 200)}`); }
+  try {
+    const wf = asList(await slick("GET", "/workflows?limit=250"));
+    out.workflows = wf.filter((w) => w?.active).map((w) => ({ id: w.workflow_id, name: w.name, entry: w.entry_rule }));
+  } catch (e) { out.errors.push(`workflows: ${String(e.message || e).slice(0, 200)}`); }
+  stState.activity = out;
+  console.log("SlickText activity:", JSON.stringify(out));
+  return out;
+}
+
 // ---- "Recently cancelled" list: members whose access ended in the last 90 days ----
 const CANCEL_LIST_NAME = process.env.SLICKTEXT_CANCELLED_LIST_NAME || "Recently cancelled";
 const listIdOf = (l) => Number(l?.contact_list_id ?? l?.list_id ?? l?.id ?? 0) || null;
@@ -2369,6 +2427,10 @@ async function syncCancelledList() {
   const r = { want: 0, toAdd: 0, toRemove: 0, added: 0, removed: 0, notInSlickText: 0, optedOut: 0, errors: [] };
   const listId = await ensureCancelledList();
   r.listId = listId;
+  if (!stState.cancelLoaded) {
+    try { r.loadedFromList = await loadListMembers(listId, stState.cancelOn); stState.cancelLoaded = true; }
+    catch (e) { r.errors.push(`list load: ${String(e.message || e).slice(0, 200)}`); }
+  }
   const now = Date.now() / 1000, d90 = now - 90 * 86400, d180 = now - 180 * 86400;
   const want = new Set(), aged = new Set(), activePhones = new Set();
   for (const m of memberIndex.byId.values()) {
@@ -2451,12 +2513,29 @@ async function syncActiveMembersToSlickText({ mode } = {}) {
     }
     for (const p of want.keys()) drop.delete(p); // same phone still active on another account
     r.activeWithPhone = want.size;
+
+    // First run after a restart: learn who's already on the list instead of re-adding them all.
+    if (!stState.listLoaded) {
+      try {
+        r.loadedFromList = await loadListMembers(ST.list, stState.onList);
+        stState.listLoaded = true;
+        console.log(`SlickText: ${r.loadedFromList} contacts already on the active list`);
+      } catch (e) {
+        r.errors.push(`list load: ${String(e.message || e).slice(0, 200)}`);
+      }
+    }
     r.ended = drop.size;
 
-    const addPhones = [...want.keys()].filter((p) => !stState.onList.has(p));
+    let addPhones = [...want.keys()].filter((p) => !stState.onList.has(p));
     const removePhones = [...drop.keys()].filter((p) => !stState.offList.has(p));
     r.toAdd = addPhones.length;
     r.toRemove = removePhones.length;
+    // Safety: if we couldn't read the list, don't push thousands of contacts through the add loop.
+    const maxAdds = Number(process.env.SLICKTEXT_MAX_ADDS_PER_RUN || 1500);
+    if (!stState.listLoaded && addPhones.length > maxAdds) {
+      r.errors.push(`skipped ${addPhones.length} adds: active list not loaded yet (cap ${maxAdds})`);
+      addPhones = [];
+    }
 
     // Dry run: check the API works on a small sample, change nothing
     const sample = mode === "dry" ? addPhones.slice(0, 15) : addPhones;
@@ -2513,6 +2592,7 @@ async function syncActiveMembersToSlickText({ mode } = {}) {
         removeIds.forEach(([p]) => { stState.offList.add(p); stState.onList.delete(p); });
         r.removed = removeIds.length;
       }
+      try { await checkSlickTextActivity(); } catch {}
       try { r.cancelled = await syncCancelledList(); stState.lastCancel = r.cancelled; }
       catch (e) { r.cancelled = { error: String(e.message || e) }; }
     }
@@ -2527,6 +2607,9 @@ async function syncActiveMembersToSlickText({ mode } = {}) {
   return r;
 }
 
+// Read-only SlickText activity check 2 minutes after start, so restarts show up in the logs
+setTimeout(() => { if (process.env.SLICKTEXT_API_KEY) checkSlickTextActivity().catch(() => {}); }, 2 * 60 * 1000);
+
 app.post("/admin/slicktext-sync", async (req, res) => {
   if (!process.env.ADMIN_TOKEN || req.headers["x-admin-token"] !== process.env.ADMIN_TOKEN) {
     return res.status(401).json({ error: "unauthorized" });
@@ -2539,7 +2622,7 @@ app.get("/admin/slicktext-sync/status", (req, res) => {
   if (!process.env.ADMIN_TOKEN || req.headers["x-admin-token"] !== process.env.ADMIN_TOKEN) {
     return res.status(401).json({ error: "unauthorized" });
   }
-  res.json(stState.last || { note: "not run yet" });
+  res.json({ ...(stState.last || { note: "not run yet" }), activity: stState.activity });
 });
 
 // ---------------------------------------------------------------------------
