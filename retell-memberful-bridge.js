@@ -254,12 +254,15 @@ async function refreshDiscordNames() {
 }
 
 // Which Discord role(s) each Memberful plan should give (matched by role NAME, so role IDs don't matter)
-function expectedRolesForPlan(planName) {
+function expectedRolesForPlan(planName, sub) {
   // Roles Memberful actually gives each plan (checked against the server, Dec 2026). Any one of
   // the listed roles counts as "has the role"; the first is the one the auto fix would add.
+  // "7-Day Trial" plans keep their name after the member converts, so with a subscription we go
+  // by its trial end date: in trial -> the (T) role, converted -> the paid role.
   const n = (planName || "").toLowerCase();
   const yearly = /year|\(y\)/.test(n);
-  const trial = /trial/.test(n);
+  const nowS = Date.now() / 1000;
+  const trial = sub ? !!(sub.trialEndAt && sub.trialEndAt > nowS) : /trial/.test(n);
   if (/mentee|mentorship/.test(n)) return /all access/.test(n) ? ["Mentee + All Access (Y)", "All Access (Y)"] : ["Mentee + Live (Y)", "Mentees"];
   if (/all access/.test(n)) {
     if (/instant alerts|sms/.test(n)) return ["All Access + Instant Alerts", "All Access", "All Access (Y)"];
@@ -270,14 +273,16 @@ function expectedRolesForPlan(planName) {
   if (/sports/.test(n)) return /option/.test(n) ? ["Sports + Options"] : ["Sports Bettors", "Sports (T)"];
   if (/live trading/.test(n)) {
     if (/add-?on/.test(n)) return ["Add On", "Live Trading (Y)"];
-    return yearly ? ["Live Trading (Y)"] : trial ? ["Live Trading (T)", "Live Trading"] : ["Live Trading"];
+    return yearly ? ["Live Trading (Y)"] : trial ? ["Live Trading (T)"] : ["Live Trading"];
   }
-  if (/free trial/.test(n)) return ["Free Trial"];
-  if (/option/.test(n)) return yearly ? ["Options (Y)"] : trial ? ["Options (T)", "PREMIUM_MEMBERS"] : ["PREMIUM_MEMBERS"];
+  if (/option/.test(n)) return yearly ? ["Options (Y)"] : trial ? ["Options (T)"] : ["PREMIUM_MEMBERS"];
+  if (/free trial/.test(n)) return trial ? ["Free Trial"] : ["PREMIUM_MEMBERS"];
   return [];
 }
 
-async function discordStatus(discordUserId, activePlanNames = []) {
+async function discordStatus(discordUserId, activePlans = []) {
+  // activePlans: subscription objects (preferred, so trials vs converted are told apart) or plan names
+  const activePlanNames = activePlans.map((p) => (typeof p === "string" ? p : p?.plan?.name));
   if (!process.env.DISCORD_BOT_TOKEN || !process.env.DISCORD_GUILD_ID) return { checked: false };
   if (!discordUserId) return { checked: true, linked: false, summary: "No Discord account linked in Memberful" };
   try {
@@ -292,8 +297,9 @@ async function discordStatus(discordUserId, activePlanNames = []) {
     const name = body.user?.global_name || body.user?.username || "";
     const lower = roles.map((r) => String(r).toLowerCase());
     // For each active plan, does the member have the role that plan should give?
-    const planChecks = activePlanNames.map((plan) => {
-      const expected = expectedRolesForPlan(plan);
+    const planChecks = activePlans.map((p) => {
+      const plan = typeof p === "string" ? p : p?.plan?.name;
+      const expected = expectedRolesForPlan(plan, typeof p === "string" ? undefined : p);
       const ok = !expected.length || expected.some((e) => lower.includes(e.toLowerCase()));
       return { plan, expected_role: expected.join(" or ") || null, has_role: ok };
     });
@@ -349,7 +355,7 @@ app.post("/lookup-member", verifyRetell, async (req, res) => {
         // Discord: linked? in the server? which roles?
         discord: m.source === "LaunchPass"
           ? { checked: false, summary: "Joined Discord through LaunchPass; the lookup can't see their Discord account" }
-          : await discordStatus(m.discordUserId, active.filter((x) => x.source !== "LaunchPass").map((x) => x.plan?.name)),
+          : await discordStatus(m.discordUserId, active.filter((x) => x.source !== "LaunchPass")),
       },
     });
   } catch (e) {
@@ -1201,7 +1207,7 @@ async function runNameSearch(ticketId) {
       body = `No Memberful accounts found for "${query}". Try just the last name, or a different spelling.`;
     } else {
       const shown = hits.slice(0, 25);
-      const discordLines = await Promise.all(shown.map((m) => discordStatus(m.discordUserId, (m.subscriptions || []).filter((x) => x.active).map((x) => x.plan?.name))));
+      const discordLines = await Promise.all(shown.map((m) => discordStatus(m.discordUserId, (m.subscriptions || []).filter((x) => x.active && x.source !== "LaunchPass"))));
       const rows = shown.map((m, i) => {
         const d = describeMember(m);
         const email = (m.email || "").toLowerCase();
@@ -3328,7 +3334,7 @@ async function runRoleFix({ forceMode } = {}) {
           if (s.source !== "LaunchPass") {
             const activated = s.activatedAt || s.createdAt || 0;
             if (now - activated < grace) g.settled = false;
-            const expected = expectedRolesForPlan(s.plan?.name);
+            const expected = expectedRolesForPlan(s.plan?.name, s);
             if (expected.length) {
               g.planRoleNames.add(expected.join("|"));
               (g.planNames ||= new Map()).set(expected.join("|"), s.plan?.name || "");
