@@ -275,7 +275,8 @@ function expectedRolesForPlan(planName, sub) {
     if (/add-?on/.test(n)) return ["Add On", "Live Trading (Y)"];
     return yearly ? ["Live Trading (Y)"] : trial ? ["Live Trading (T)"] : ["Live Trading"];
   }
-  if (/option/.test(n)) return yearly ? ["Options (Y)"] : trial ? ["Options (T)"] : ["PREMIUM_MEMBERS"];
+  // Options trials: the older "7-Day Trial" plan gives Options (T); the current "7-Day Free Trial" gives Free Trial
+  if (/option/.test(n)) return yearly ? ["Options (Y)"] : trial ? ["Options (T)", "Free Trial"] : ["PREMIUM_MEMBERS"];
   if (/free trial/.test(n)) return trial ? ["Free Trial"] : ["PREMIUM_MEMBERS"];
   return [];
 }
