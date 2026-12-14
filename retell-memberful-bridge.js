@@ -3321,7 +3321,10 @@ async function runRoleFix({ forceMode } = {}) {
             const activated = s.activatedAt || s.createdAt || 0;
             if (now - activated < grace) g.settled = false;
             const expected = expectedRolesForPlan(s.plan?.name);
-            if (expected.length) g.planRoleNames.add(expected.join("|"));
+            if (expected.length) {
+              g.planRoleNames.add(expected.join("|"));
+              (g.planNames ||= new Map()).set(expected.join("|"), s.plan?.name || "");
+            }
           }
         } else if (s.expiresAt && now - s.expiresAt < 14 * 86400) g.recentEnd = true;
       }
@@ -3352,7 +3355,8 @@ async function runRoleFix({ forceMode } = {}) {
         const ids2 = names.map((n) => byName.get(n.toLowerCase())).filter(Boolean);
         if (!ids2.length) { skipped.push({ discordId: id, email: who, reason: `no Discord role named ${names.join(" or ")}` }); continue; }
         ids2.forEach((r) => wantedPlanIds.add(r));
-        if (!ids2.some((r) => haveSet.has(r))) adds.push({ discordId: id, email: who, roleId: ids2[0], role: byId.get(ids2[0]), kind: "plan" });
+        if (!ids2.some((r) => haveSet.has(r))) adds.push({ discordId: id, email: who, roleId: ids2[0], role: byId.get(ids2[0]), kind: "plan",
+          plan: g.planNames?.get(group) || "", has: have.map((r) => byId.get(r)).filter(Boolean) });
       }
 
       // 2. Unlocked roles
@@ -3424,6 +3428,18 @@ async function runRoleFix({ forceMode } = {}) {
     const byRole = {};
     for (const a of adds) byRole[a.role] = (byRole[a.role] || 0) + 1;
     if (adds.length) console.log(`Role fix by role: ${JSON.stringify(byRole)}`);
+    // Which plans those come from, and what roles those members DO have (to spot plan->role mismatches)
+    const detail = {};
+    for (const a of adds) {
+      const d = (detail[a.role] ||= { plans: {}, hasRoles: {}, noRoles: 0 });
+      d.plans[a.plan] = (d.plans[a.plan] || 0) + 1;
+      if (!a.has?.length) d.noRoles++;
+      for (const r of a.has || []) d.hasRoles[r] = (d.hasRoles[r] || 0) + 1;
+    }
+    const top = (o, n) => Object.fromEntries(Object.entries(o).sort((x, y) => y[1] - x[1]).slice(0, n));
+    for (const [role, d] of Object.entries(detail)) {
+      console.log(`Role fix detail [${role}]: plans ${JSON.stringify(top(d.plans, 6))}; no roles at all ${d.noRoles}; roles they do have ${JSON.stringify(top(d.hasRoles, 8))}`);
+    }
   } catch (e) {
     roleFix.errors = [...errors, String(e.message || e).slice(0, 300)];
     console.error("Role fix failed:", e);
