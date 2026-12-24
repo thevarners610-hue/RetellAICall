@@ -6,6 +6,8 @@
 //  - /send-link-text: Riya texts the caller a fixed link via a Zapier -> SlickText Zap
 //  - One-time backlog cleanup: reply in each stuck AI-handoff ticket's email
 //    thread, then close it (POST /admin/backlog-reply)
+//  - Chargeback auto-cancel (every 15 min): turns off auto-renew for members who open
+//    a chargeback (dry run unless DISPUTE_CANCEL_MODE=live)
 //  - Daily dispute alert (9 AM Puerto Rico): posts Stripe disputes that need a
 //    response soon as a phone/computer push notification and/or email
 //  - Auto-merge duplicate tickets: a new ticket from someone who already has an
@@ -2209,6 +2211,199 @@ app.post("/admin/dispute-alert", async (req, res) => {
     return res.status(401).json({ error: "unauthorized" });
   }
   try { res.json(await sendDisputeAlert()); } catch (e) { res.status(500).json({ error: String(e.message || e) }); }
+});
+
+// ---------------------------------------------------------------------------
+// Chargeback auto-cancel: stop billing a member as soon as they open a chargeback
+//
+// Every 15 minutes, looks for Stripe disputes opened since the last check. For each
+// one it finds the member by the email on the disputed payment and turns OFF
+// auto-renew on every active plan that would charge them again (Memberful
+// subscriptionSetAutoRenew(false); LaunchPass plans: Stripe cancel_at_period_end).
+// They keep access until the end of what they already paid for. Nothing is
+// refunded, no access is removed, and the dispute itself is never touched.
+// A note goes on the member's HubSpot contact so agents can see why.
+//
+// DISPUTE_CANCEL_MODE: "dry" (default) only reports what it would do,
+//   "live" makes the change, "off" disables it.
+// Uses STRIPE_DISPUTES_KEY (Disputes: Read) to list disputes and STRIPE_WRITE_KEY
+// (Charges + Customers read, Subscriptions write) to read the payment's email.
+// First run starts from "now", so older disputes are never swept up.
+// See what it did or would do:  GET /admin/dispute-autocancel  (header x-admin-token)
+// Run a check now:              POST /admin/dispute-autocancel (header x-admin-token)
+//   optional ?since=<unix seconds> (dry mode only) to preview past disputes
+// ---------------------------------------------------------------------------
+
+const DAC_INTERVAL_MS = 15 * 60 * 1000;
+const dac = { started: 0, since: 0, handled: [], log: [], running: false, loaded: null, lastRun: null };
+const dacMode = () => (process.env.DISPUTE_CANCEL_MODE || "dry").toLowerCase();
+
+// Dry and live keep separate records, so disputes seen during a dry run still get
+// handled once it's switched to live (live picks up from when the dry run started)
+async function dacLoad() {
+  const mode = dacMode();
+  if (dac.loaded === mode) return;
+  await stateReady;
+  Object.assign(dac, { started: 0, since: 0, handled: [], log: [] });
+  if (db) {
+    try {
+      const row = await loadState(`dispute_autocancel_${mode}`);
+      if (row?.value) Object.assign(dac, { started: row.value.started || 0, since: row.value.since || 0, handled: row.value.handled || [], log: row.value.log || [] });
+      if (!dac.since && mode === "live") {
+        const dry = await loadState("dispute_autocancel_dry");
+        if (dry?.value?.started) dac.since = dry.value.started;
+      }
+    } catch (e) { console.error("Chargeback auto-cancel: couldn't load saved state:", String(e.message || e).slice(0, 200)); }
+  }
+  if (!dac.since) dac.since = Math.floor(Date.now() / 1000); // start from now, never sweep up old disputes
+  if (!dac.started) dac.started = dac.since;
+  dac.loaded = mode;
+}
+async function dacSave() {
+  dac.handled = dac.handled.slice(-1000);
+  dac.log = dac.log.slice(-200);
+  await saveState(`dispute_autocancel_${dac.loaded}`, { started: dac.started, since: dac.since, handled: dac.handled, log: dac.log });
+}
+
+async function disputesCreatedSince(since) {
+  const out = [];
+  let startingAfter = null;
+  for (let page = 0; page < 10; page++) {
+    const qs = new URLSearchParams({ limit: "100", "created[gte]": String(since) });
+    if (startingAfter) qs.set("starting_after", startingAfter);
+    const body = await stripeGet(`/disputes?${qs}`, process.env.STRIPE_DISPUTES_KEY);
+    out.push(...(body.data || []));
+    if (!body.has_more || !body.data?.length) break;
+    startingAfter = body.data[body.data.length - 1].id;
+  }
+  return out.sort((a, b) => a.created - b.created);
+}
+
+// The email the disputed payment belongs to
+async function disputeEmail(d) {
+  const key = process.env.STRIPE_WRITE_KEY;
+  const chargeId = typeof d.charge === "string" ? d.charge : d.charge?.id;
+  let ch = null;
+  if (chargeId && key) { try { ch = await stripeGet(`/charges/${chargeId}`, key); } catch (e) { console.error(`Chargeback auto-cancel: couldn't read charge for ${d.id}:`, String(e.message || e).slice(0, 200)); } }
+  let email = ch?.billing_details?.email || ch?.receipt_email || null;
+  if (!email && ch?.customer && key) {
+    try { email = (await stripeGet(`/customers/${ch.customer}`, key))?.email || null; } catch {}
+  }
+  if (!email) email = d.evidence?.customer_email_address || null;
+  return { email: email ? String(email).trim().toLowerCase() : null, charge: ch };
+}
+
+async function contactIdForEmail(email) {
+  const r = await hubspot("POST", "/crm/v3/objects/contacts/search", {
+    filterGroups: [{ filters: [{ propertyName: "email", operator: "EQ", value: email }] }],
+    properties: ["email"], limit: 1,
+  });
+  return r.results?.[0]?.id || null;
+}
+
+async function handleNewDispute(d, mode) {
+  const entry = {
+    dispute: d.id, opened: d.created, amount: usd(d.amount), reason: (d.reason || "").replace(/_/g, " "),
+    mode, email: null, plans: [], skipped: [], error: null,
+  };
+  try {
+    const { email, charge } = await disputeEmail(d);
+    entry.email = email;
+    entry.paidFor = charge?.description || null;
+    if (!email) { entry.error = "no email on the disputed payment"; return entry; }
+    const m = await liveMemberForEmail(email);
+    if (!m) { entry.error = "no Memberful or LaunchPass member with this email"; return entry; }
+    for (const s of m.subscriptions || []) {
+      const label = `${s.plan?.name || "plan"}${planPrice(s.plan) ? ` (${planPrice(s.plan)})` : ""}${s.source ? ` [${s.source}]` : ""}`;
+      if (!s.active) continue;
+      if (!s.autorenew) { entry.skipped.push(`${label}: auto-renew already off`); continue; }
+      if (s.source === "Whop") { entry.skipped.push(`${label}: Whop plan, cancel it in Whop`); continue; }
+      if (s.source === "LaunchPass" && !process.env.STRIPE_WRITE_KEY) { entry.skipped.push(`${label}: LaunchPass, STRIPE_WRITE_KEY not set`); continue; }
+      if (mode === "live") {
+        if (s.source === "LaunchPass") {
+          await stripeWrite(`/subscriptions/${s.stripeSubscriptionId}`, { cancel_at_period_end: "true", "metadata[canceled_by]": `Chargeback auto-cancel (${d.id})` });
+        } else {
+          const r = await memberful(SET_AUTORENEW, { id: s.id, autorenew: false });
+          if (r.errors) throw new Error(`Memberful: ${r.errors[0]?.message}`);
+        }
+      }
+      entry.plans.push(label);
+    }
+    if (mode === "live" && entry.plans.length && process.env.HUBSPOT_TOKEN) {
+      try {
+        const contactId = await contactIdForEmail(email);
+        if (contactId) {
+          await hubspot("POST", "/crm/v3/objects/notes", {
+            properties: {
+              hs_timestamp: new Date().toISOString(),
+              hs_note_body: `<b>Chargeback opened</b> for ${entry.amount} (${entry.reason}) on ${longDate(d.created)}.<br>Auto-renew was turned OFF automatically so they aren't charged again: ${entry.plans.join("; ")}.<br>They keep access until the end of what they paid for. Nothing was refunded. Don't refund the disputed payment (the bank already took it back).`,
+            },
+            associations: [{ to: { id: contactId }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: 202 }] }],
+          });
+          entry.hubspotNote = true;
+        }
+      } catch (e) { entry.noteError = String(e.message || e).slice(0, 200); }
+    }
+  } catch (e) {
+    entry.error = String(e.message || e).slice(0, 300);
+  }
+  return entry;
+}
+
+async function runDisputeAutoCancel({ since } = {}) {
+  const mode = dacMode();
+  if (mode === "off") return { mode, skipped: "DISPUTE_CANCEL_MODE is off" };
+  if (!process.env.STRIPE_DISPUTES_KEY) return { mode, skipped: "Set STRIPE_DISPUTES_KEY" };
+  if (dac.running) return { mode, skipped: "already running" };
+  dac.running = true;
+  try {
+    await dacLoad();
+    const preview = since != null && mode === "dry"; // a look back at past disputes, changes nothing and isn't remembered
+    const from = preview ? Number(since) : dac.since;
+    const startedAt = Math.floor(Date.now() / 1000);
+    const disputes = (await disputesCreatedSince(from)).filter((d) => preview || !dac.handled.includes(d.id));
+    const results = [];
+    const permanent = (e) => !e || e === "no email on the disputed payment" || /^no Memberful/.test(e);
+    for (const d of disputes) {
+      const entry = await handleNewDispute(d, mode);
+      results.push(entry);
+      if (!preview && permanent(entry.error)) dac.handled.push(d.id);
+      if (!preview) dac.log.push(entry);
+    }
+    if (!preview) {
+      // Move the window forward, but keep the start of any dispute that errored so it's tried again
+      const retry = results.filter((r) => !permanent(r.error));
+      dac.since = retry.length ? Math.min(...retry.map((r) => r.opened)) : Math.max(dac.since, startedAt - 600);
+      await dacSave();
+    }
+    const changed = results.filter((r) => r.plans.length);
+    if (changed.length) console.log(`Chargeback auto-cancel (${mode}): ${changed.length} member(s)`, JSON.stringify(changed));
+    // Push only for real changes, so dry runs stay quiet
+    if (mode === "live" && changed.length && process.env.ALERT_NTFY_TOPIC) {
+      await fetch(`https://ntfy.sh/${encodeURIComponent(process.env.ALERT_NTFY_TOPIC)}`, {
+        method: "POST",
+        headers: { Title: `Chargeback: auto-renew turned off for ${changed.length} member${changed.length > 1 ? "s" : ""}`, Tags: "credit_card" },
+        body: changed.map((r) => `${r.email}: ${r.amount} (${r.reason}) - ${r.plans.join("; ")}`).join("\n"),
+      }).catch(() => {});
+    }
+    dac.lastRun = { at: startedAt, mode, checked: disputes.length, changed: changed.length };
+    return { mode, preview, checked: disputes.length, results };
+  } finally {
+    dac.running = false;
+  }
+}
+
+setInterval(() => { runDisputeAutoCancel().catch((e) => console.error("Chargeback auto-cancel failed:", e)); }, DAC_INTERVAL_MS);
+setTimeout(() => { runDisputeAutoCancel().catch((e) => console.error("Chargeback auto-cancel failed:", e)); }, 60 * 1000);
+
+app.get("/admin/dispute-autocancel", async (req, res) => {
+  if (!process.env.ADMIN_TOKEN || req.headers["x-admin-token"] !== process.env.ADMIN_TOKEN) return res.status(401).json({ error: "unauthorized" });
+  await dacLoad().catch(() => {});
+  res.json({ mode: dacMode(), since: dac.since, lastRun: dac.lastRun, recent: dac.log.slice(-50) });
+});
+app.post("/admin/dispute-autocancel", async (req, res) => {
+  if (!process.env.ADMIN_TOKEN || req.headers["x-admin-token"] !== process.env.ADMIN_TOKEN) return res.status(401).json({ error: "unauthorized" });
+  try { res.json(await runDisputeAutoCancel({ since: req.query?.since })); } catch (e) { res.status(500).json({ error: String(e.message || e) }); }
 });
 
 // ---------------------------------------------------------------------------
